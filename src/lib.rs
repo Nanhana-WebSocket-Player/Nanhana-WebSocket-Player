@@ -36,6 +36,7 @@ pub fn root() -> impl Piece {
                 .icon(res::vectors::tab_items)
                 .row(rows::toggle(&SHOW_DONE, res::str::show_done())),
         )
+        .provider(&day_piece_appfair::APP_FAIR)
         .install();
 
     Scene::scoped(move |scene| {

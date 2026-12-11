@@ -6,7 +6,7 @@ schema = 1
 id = "dev.example.nanhanawebsocketplayer"
 title = "Nanhana! WebSocket Player"
 build = 1
-targets = ["ios-uikit", "android-material", "harmony-arkui", "macos-appkit", "macos-gtk", "macos-qt", "linux-gtk", "linux-qt", "windows-winui", "windows-xaml", "web-dom"]
+targets = ["ios-uikit", "android-material", "harmony-arkui", "macos-appkit", "macos-gtk", "macos-qt", "linux-gtk", "linux-qt", "windows-winui", "web-dom"]
 
 # The window's size and minimum size in points, for every platform with resizable windows.
 [window]
