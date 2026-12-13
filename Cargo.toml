@@ -11,16 +11,19 @@ default = ["mock"]
 appkit = ["day/appkit", "audio"]
 gtk = ["day/gtk", "audio"]
 qt = ["day/qt", "audio"]
-uikit = ["day/uikit", "audio"]
-material = ["day/material", "audio"]
+uikit = ["day/uikit", "media", "day-piece-media/uikit"]
+material = ["day/material", "media", "day-piece-media/material"]
 winui = ["day/winui", "audio"]
 arkui = ["day/arkui"]
 dom = ["day/dom"]
 mock = ["day/mock"]
-# Real audio output (cpal) on the native backends. Web (dom) and Harmony (arkui) use the
-# stub engine for now: cpal has no Harmony host, and its WebAudio host needs the
-# wasm-bindgen feature plus a thread-free engine. Mock does not enable it either.
+# Real audio output (cpal) on the desktop backends. Mobile (uikit/material) uses
+# day-piece-media's native player instead: cpal's Android backend links libaaudio,
+# which the API 24 sysroot Day links against does not have, and its iOS frameworks
+# are not linked by xcodebuild. Web (dom) and Harmony (arkui) use the stub engine
+# for now. Mock enables neither.
 audio = ["dep:cpal"]
+media = ["dep:day-piece-media"]
 
 # Cargo defaults to rlib; the mobile pipeline requests staticlib/cdylib via `cargo rustc`.
 [lib]
@@ -40,6 +43,9 @@ day-part-http = "0.*"
 # Optional: only real backends enable it, so bare cargo (mock, CI preflight on
 # a runner without ALSA headers) never builds alsa-sys.
 cpal = { version = "0.17", optional = true }
+# Native media player for iOS/Android (AVPlayer / MediaPlayer), fed the
+# protocol's WAV bridge URL. Optional so desktop/mock builds skip it.
+day-piece-media = { version = "0.*", optional = true }
 
 [build-dependencies]
 day-build = { version = "0.*" }
@@ -67,10 +73,8 @@ unwrap_used = "warn"
 version = "0.1.0"
 
 # cpal's CoreAudio backend needs these frameworks linked into the Xcode host
-# (ios-uikit / macos-appkit link the Rust staticlib; the plain-cargo desktop
-# builds get them from rustc's own link line).
-[package.metadata.day.ios]
-frameworks = ["CoreAudio", "AudioToolbox", "AudioUnit", "AVFoundation"]
-
+# (macos-appkit links the Rust staticlib; the plain-cargo desktop builds get
+# them from rustc's own link line). iOS uses day-piece-media, which declares
+# its own frameworks.
 [package.metadata.day.macos]
 frameworks = ["CoreAudio", "AudioToolbox", "AudioUnit", "AVFoundation"]

@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use day_part_http::WsSender;
 
 /// Retry delays after an abnormal drop; the last one repeats.
+#[cfg_attr(feature = "media", allow(dead_code))]
 const BACKOFF: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -44,14 +45,18 @@ const BACKOFF: [Duration; 4] = [
     Duration::from_secs(10),
 ];
 /// Delay between retries while waiting for a stream to go live.
+#[cfg_attr(feature = "media", allow(dead_code))]
 const WAITING_RETRY: Duration = Duration::from_secs(10);
 /// A handshake that has not opened by now counts as a drop.
+#[cfg_attr(feature = "media", allow(dead_code))]
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// An open socket with no audio frame for this long counts as dropped
 /// (a live stream sends one frame every second; spec §10.6 leaves the
 /// interval unguaranteed, so the watchdog leaves generous room).
+#[cfg_attr(feature = "media", allow(dead_code))]
 const SILENCE_TIMEOUT_MS: u64 = 6_000;
 /// How often the connection supervisor wakes to check its flags.
+#[cfg_attr(feature = "media", allow(dead_code))]
 const SUPERVISOR_TICK: Duration = Duration::from_millis(100);
 
 /// Lock, riding out poisoning: every state behind these mutexes is plain
@@ -197,8 +202,16 @@ impl Engine {
         });
         post(EngineStatus::Connecting);
 
-        audio::spawn(shared.clone(), post.clone(), post_stats);
-        supervisor::spawn(shared.clone(), post, sender.clone());
+        // Mobile plays through the platform media player (the WAV
+        // bridge URL); desktop runs the cpal WebSocket engine. The
+        // supervisor only exists for the WebSocket path.
+        #[cfg(feature = "media")]
+        media_engine::start(shared.clone(), post, post_stats);
+        #[cfg(not(feature = "media"))]
+        {
+            audio::spawn(shared.clone(), post.clone(), post_stats);
+            supervisor::spawn(shared.clone(), post, sender.clone());
+        }
 
         Engine { shared, sender }
     }
@@ -207,6 +220,8 @@ impl Engine {
     /// within one output buffer.
     pub fn set_volume(&self, percent: u32) {
         self.shared.volume.store(percent.min(100), Ordering::SeqCst);
+        #[cfg(feature = "media")]
+        media_engine::set_volume(percent.min(100));
     }
 
     /// Stop playback, close the connection, and cancel any pending
@@ -221,6 +236,8 @@ impl Engine {
         if let Some(sender) = lock(&self.sender).take() {
             sender.close(1000, "");
         }
+        #[cfg(feature = "media")]
+        media_engine::stop(&self.shared);
     }
 }
 
@@ -234,6 +251,7 @@ impl Drop for Engine {
 /// `Opened` is informational (it resets the backoff); the rest are
 /// terminal for the attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "media", allow(dead_code))]
 enum LinkKind {
     Opened,
     /// Clean end: `{"t":"end"}` or a close reason of `"ended"`/`"moved"`.
@@ -244,9 +262,230 @@ enum LinkKind {
     Dropped,
 }
 
+/// Mobile playback through `day-piece-media` (AVPlayer on iOS,
+/// MediaPlayer on Android), fed the protocol's WAV bridge URL derived
+/// from the WebSocket listen URL. cpal cannot link on either mobile
+/// target in Day's pipeline (Android: `libaaudio` is absent from the
+/// API 24 sysroot; iOS: xcodebuild ignores Rust framework links), and
+/// the platform players bring background audio and lock-screen
+/// controls with them.
+///
+/// `AudioSession` is a UI-thread handle, so it lives in a thread-local
+/// on the UI thread. Stop requests can arrive from the sleep-timer
+/// thread; they go through a signal the UI thread binds to, the same
+/// cross-thread setter path the status sink already uses.
+#[cfg(feature = "media")]
+mod media_engine {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use day::prelude::*;
+    use day_piece_media::{AudioSession, BackgroundAudio, PlaybackState};
+
+    use super::{EngineStatus, Shared, StatsSink, StatusSink};
+
+    thread_local! {
+        static SESSION: RefCell<Option<AudioSession>> = const { RefCell::new(None) };
+        static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+        static STOP_SIGNAL: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+    }
+
+    /// The WAV bridge URL for a WebSocket listen URL:
+    /// `wss://host/api/listen/ws?channel=1` becomes
+    /// `https://host/api/listen/channel.wav?channel=1`.
+    fn wav_url(ws_url: &str) -> Option<String> {
+        let http = ws_url
+            .strip_prefix("wss://")
+            .map(|rest| format!("https://{rest}"))
+            .or_else(|| {
+                ws_url
+                    .strip_prefix("ws://")
+                    .map(|rest| format!("http://{rest}"))
+            })?;
+        let (base, query) = http.split_once('?').unwrap_or((&http, ""));
+        let base = base.strip_suffix("/api/listen/ws")?;
+        if query.is_empty() {
+            Some(format!("{base}/api/listen/channel.wav"))
+        } else {
+            Some(format!("{base}/api/listen/channel.wav?{query}"))
+        }
+    }
+
+    pub(super) fn start(shared: Arc<Shared>, post: StatusSink, post_stats: StatsSink) {
+        let Some(url) = wav_url(&shared.url) else {
+            post(EngineStatus::Error(
+                "this server has no WAV bridge for mobile playback".to_string(),
+            ));
+            shared.stop.store(true, Ordering::SeqCst);
+            shared.finished.store(true, Ordering::SeqCst);
+            return;
+        };
+        post_stats(super::EngineStats::default());
+
+        // A fresh detached scope owns this session's reactions; the
+        // previous session (if any) is stopped and disposed first.
+        stop_session();
+        let scope = Scope::detached();
+        let session = AudioSession::new();
+        let stop_signal = scope.enter(|| Signal::new(false));
+        let retry_signal = scope.enter(|| Signal::new(0_u64));
+
+        let _ = session.set_volume(f64::from(shared.volume.load(Ordering::SeqCst)) / 100.0);
+        session.background(BackgroundAudio {
+            title: crate::res::str::app_title().into(),
+            description: crate::res::str::app_title().into(),
+            channel_name: crate::res::str::app_title().into(),
+        });
+        if let Err(e) = session.load(url.clone(), true) {
+            post(EngineStatus::Error(format!("{e:?}")));
+            return;
+        }
+
+        // Map player state onto the engine status line. An error
+        // (including the bridge's 409 while nobody is live) parks the
+        // engine in Waiting and retries, like the desktop supervisor.
+        let snapshot = session.snapshot();
+        let gate = shared.clone();
+        let post_state = post.clone();
+        let retry_setter = retry_signal.setter();
+        scope.enter(|| {
+            bind(
+                move || snapshot.get(),
+                move |snap: &day_piece_media::PlaybackSnapshot| {
+                    if gate.stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match &snap.state {
+                        PlaybackState::Idle => {}
+                        PlaybackState::Loading => post_state(EngineStatus::Buffering),
+                        PlaybackState::Playing => post_state(EngineStatus::Playing),
+                        PlaybackState::Paused => post_state(EngineStatus::Buffering),
+                        PlaybackState::Ended => {
+                            gate.finished.store(true, Ordering::SeqCst);
+                            post_state(EngineStatus::Ended);
+                        }
+                        PlaybackState::Error(_) => {
+                            gate.reconnects.fetch_add(1, Ordering::SeqCst);
+                            post_state(EngineStatus::Waiting);
+                            let retry_setter = retry_setter;
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_secs(10));
+                                static RETRY_COUNT: std::sync::atomic::AtomicU64 =
+                                    std::sync::atomic::AtomicU64::new(0);
+                                retry_setter.set(RETRY_COUNT.fetch_add(1, Ordering::SeqCst) + 1);
+                            });
+                        }
+                    }
+                },
+            );
+        });
+
+        // Retry tick: reload the bridge URL unless stopped meanwhile.
+        let retry_session = session.clone();
+        let gate = shared.clone();
+        let post_retry = post.clone();
+        scope.enter(|| {
+            bind(
+                move || retry_signal.get(),
+                move |tick: &u64| {
+                    if *tick == 0 || gate.stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    post_retry(EngineStatus::Connecting);
+                    let _ = retry_session.load(url.clone(), true);
+                },
+            );
+        });
+
+        // Stop requests from any thread land here on the UI thread.
+        let stop_session_handle = session.clone();
+        scope.enter(|| {
+            bind(
+                move || stop_signal.get(),
+                move |stopped: &bool| {
+                    if *stopped {
+                        stop_session_handle.stop();
+                    }
+                },
+            );
+        });
+
+        SESSION.with(|slot| *slot.borrow_mut() = Some(session));
+        SCOPE.with(|slot| *slot.borrow_mut() = Some(scope));
+        STOP_SIGNAL.with(|slot| *slot.borrow_mut() = Some(stop_signal));
+        *super::lock(&STOP_SETTER) = Some(stop_signal.setter());
+    }
+
+    pub(super) fn set_volume(percent: u32) {
+        SESSION.with(|slot| {
+            if let Some(session) = slot.borrow().as_ref() {
+                let _ = session.set_volume(f64::from(percent) / 100.0);
+            }
+        });
+    }
+
+    /// Stop playback. Safe from any thread: the UI thread stops the
+    /// session directly; other threads flip the bound stop signal.
+    pub(super) fn stop(shared: &Arc<Shared>) {
+        let _ = shared;
+        let on_ui_thread = SESSION.with(|slot| slot.borrow().is_some());
+        if on_ui_thread {
+            stop_session();
+        } else {
+            if let Some(setter) = *super::lock(&STOP_SETTER) {
+                setter.set(true);
+            }
+        }
+    }
+
+    fn stop_session() {
+        SESSION.with(|slot| {
+            if let Some(session) = slot.borrow_mut().take() {
+                session.stop();
+            }
+        });
+        SCOPE.with(|slot| {
+            if let Some(scope) = slot.borrow_mut().take() {
+                scope.dispose();
+            }
+        });
+        STOP_SIGNAL.with(|slot| *slot.borrow_mut() = None);
+        *super::lock(&STOP_SETTER) = None;
+    }
+
+    /// The current session's stop-signal setter, reachable from the
+    /// sleep-timer thread. Cleared when the session stops.
+    static STOP_SETTER: std::sync::Mutex<Option<day::reactive::Setter<bool>>> =
+        std::sync::Mutex::new(None);
+
+    #[cfg(test)]
+    mod tests {
+        use super::wav_url;
+
+        #[test]
+        fn wav_url_derives_from_ws_url() {
+            assert_eq!(
+                wav_url("wss://nanhana.nanhana.workers.dev/api/listen/ws?channel=1"),
+                Some(
+                    "https://nanhana.nanhana.workers.dev/api/listen/channel.wav?channel=1"
+                        .to_string()
+                )
+            );
+            assert_eq!(
+                wav_url("ws://localhost:8787/api/listen/ws?channel=2"),
+                Some("http://localhost:8787/api/listen/channel.wav?channel=2".to_string())
+            );
+            assert_eq!(wav_url("https://example.com/other"), None);
+        }
+    }
+}
+
 /// The connection supervisor: one thread that connects, watches the
 /// link, and reconnects according to the phase-2 rules until the
 /// stream ends cleanly or the user stops the engine.
+#[cfg_attr(feature = "media", allow(dead_code))]
 mod supervisor {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -859,6 +1098,7 @@ mod audio {
 /// feature bare cargo and CI preflight use): no `cpal`, so no ALSA
 /// headers needed to compile. Playback reports an error instead.
 #[cfg(not(feature = "audio"))]
+#[cfg_attr(feature = "media", allow(dead_code))]
 mod audio {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
