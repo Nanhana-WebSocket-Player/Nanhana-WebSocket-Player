@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Stage-2 engine: the self-built playback path next to the
 //! `day-piece-media` player, hardened for long listening sessions. The
 //! engine connects straight to the production stream over WebSocket
@@ -61,6 +62,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the engine reports to the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
 pub enum EngineStatus {
     Idle,
     Connecting,
@@ -89,6 +91,7 @@ pub type StatsSink = Arc<dyn Fn(EngineStats) + Send + Sync>;
 
 /// State shared between the supervisor, the receive callback, the
 /// audio thread, and the handle the UI holds.
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
 struct Shared {
     /// The listen WebSocket URL for this session.
     url: String,
@@ -121,6 +124,7 @@ struct Shared {
     last_audio_ms: AtomicU64,
 }
 
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
 impl Shared {
     fn new(url: String, volume_percent: u32) -> Self {
         Self {
@@ -530,6 +534,7 @@ fn push_audio(shared: &Arc<Shared>, frame: &[u8]) {
 /// bending smoothly toward ±2 beyond it, so a hot gained sample never
 /// clips flat (integer devices apply their final hard limit in the
 /// format conversion).
+#[cfg(feature = "audio")]
 fn soft_clamp(x: f32) -> f32 {
     if x > 1.0 {
         1.0 + (x - 1.0) / (1.0 + (x - 1.0))
@@ -549,6 +554,7 @@ fn soft_clamp(x: f32) -> f32 {
 /// scheduled buffers — samples simply flow through. The only
 /// discontinuities are underruns and live-resync cuts, and those get
 /// a short decay-and-fade treatment in the player.
+#[cfg(feature = "audio")]
 mod audio {
     use std::collections::VecDeque;
     use std::sync::Arc;
@@ -849,6 +855,30 @@ mod audio {
     }
 }
 
+/// Audio output stub for builds without a real backend (the `mock`
+/// feature bare cargo and CI preflight use): no `cpal`, so no ALSA
+/// headers needed to compile. Playback reports an error instead.
+#[cfg(not(feature = "audio"))]
+mod audio {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use super::{EngineStatus, Shared, StatsSink, StatusSink};
+
+    pub(super) const SAMPLE_RATE: u32 = 48_000;
+    pub(super) const START_SAMPLES: usize = SAMPLE_RATE as usize * 2;
+    pub(super) const MAX_QUEUED_SAMPLES: usize = SAMPLE_RATE as usize * 4;
+
+    pub(super) fn spawn(shared: Arc<Shared>, post: StatusSink, _post_stats: StatsSink) {
+        post(EngineStatus::Error(
+            "audio output is not available in this build".to_string(),
+        ));
+        shared.stop.store(true, Ordering::SeqCst);
+        shared.finished.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
 impl Shared {
     /// The current volume as a `u16` percent, for the player's
     /// per-buffer gain refresh.
