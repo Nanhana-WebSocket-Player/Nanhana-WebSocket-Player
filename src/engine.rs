@@ -1,0 +1,858 @@
+//! Stage-2 engine: the self-built playback path next to the
+//! `day-piece-media` player, hardened for long listening sessions. The
+//! engine connects straight to the production stream over WebSocket
+//! (through `day-part-http`), receives the marker-framed raw PCM
+//! described in `protocol-spec-v0.md`, and plays it through `cpal` with
+//! its own jitter buffer — the native counterpart of the web listener.
+//!
+//! Phase 2 adds the session behaviour:
+//!
+//! - **Auto-reconnect.** A supervisor thread owns the connection. An
+//!   abnormal drop (transport error, unexpected close, a socket that
+//!   goes silent) is retried with backoff (1 s → 2 s → 5 s → 10 s cap);
+//!   a connect rejected as not live (409) parks the engine in a
+//!   *waiting* state that retries every 10 s, so starting the engine
+//!   just before the host goes live is a valid flow. A clean end
+//!   (`{"t":"end"}` or a close reason of `"ended"`) never reconnects.
+//! - **Volume.** A 0–100 % gain applied to the samples in the `cpal`
+//!   path, soft-clamped.
+//! - **Readouts.** Buffer level, reconnect count, and underrun count
+//!   for the current session are reported alongside the status, for
+//!   the two-hour soak test.
+//!
+//! Threading: the supervisor thread owns the WebSocket lifecycle; the
+//! receive callback runs on the transport's own thread and only moves
+//! samples into the queue; the `cpal` stream lives on one dedicated
+//! audio thread and is *not* rebuilt on reconnect — the queue simply
+//! starves and refills, and the phase-1 jitter algorithm (start at
+//! 2.0 s, resume at 1.0 s, resync past 4 s) rides it out. Everything
+//! reports to the UI only through the sinks (Day signal setters),
+//! never by touching UI state directly.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use day_part_http::WsSender;
+
+/// Retry delays after an abnormal drop; the last one repeats.
+const BACKOFF: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+/// Delay between retries while waiting for a stream to go live.
+const WAITING_RETRY: Duration = Duration::from_secs(10);
+/// A handshake that has not opened by now counts as a drop.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// An open socket with no audio frame for this long counts as dropped
+/// (a live stream sends one frame every second; spec §10.6 leaves the
+/// interval unguaranteed, so the watchdog leaves generous room).
+const SILENCE_TIMEOUT_MS: u64 = 6_000;
+/// How often the connection supervisor wakes to check its flags.
+const SUPERVISOR_TICK: Duration = Duration::from_millis(100);
+
+/// Lock, riding out poisoning: every state behind these mutexes is plain
+/// data whose invariants a panicking holder cannot break halfway.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the engine reports to the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineStatus {
+    Idle,
+    Connecting,
+    Waiting,
+    Buffering,
+    Playing,
+    Ended,
+    Error(String),
+}
+
+/// Session counters for the soak test, reported a few times a second.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EngineStats {
+    /// Seconds of audio currently sitting in the jitter buffer.
+    pub buffer_secs: f32,
+    /// Connection attempts after the first (drops and waiting retries).
+    pub reconnects: u32,
+    /// Times playback ran dry and had to rebuffer.
+    pub underruns: u32,
+}
+
+/// A write-only channel into the UI's status signal.
+pub type StatusSink = Arc<dyn Fn(EngineStatus) + Send + Sync>;
+/// A write-only channel into the UI's stats signal.
+pub type StatsSink = Arc<dyn Fn(EngineStats) + Send + Sync>;
+
+/// State shared between the supervisor, the receive callback, the
+/// audio thread, and the handle the UI holds.
+struct Shared {
+    /// The listen WebSocket URL for this session.
+    url: String,
+    /// Decoded samples waiting to be played (PCM16LE mono at 48 kHz).
+    queue: Mutex<std::collections::VecDeque<i16>>,
+    /// The output side is currently draining the queue (vs. emitting
+    /// silence while it rebuffers).
+    audible: AtomicBool,
+    /// The queue was trimmed back to live; the player must resync.
+    cut: AtomicBool,
+    /// The server signalled a clean end; play out and stop.
+    ended: AtomicBool,
+    /// Everything winds down (user stop, or a fatal audio error).
+    stop: AtomicBool,
+    /// Terminal for the UI: the engine can be replaced by a fresh one.
+    finished: AtomicBool,
+    /// The handle is still the live one; a replaced engine may not post.
+    alive: AtomicBool,
+    /// Connection attempts after the first, this session.
+    reconnects: AtomicU32,
+    /// Playback underruns, this session.
+    underruns: AtomicU32,
+    /// Playback gain, 0–100 %.
+    volume: AtomicU32,
+    /// Attempt counter; callbacks from older attempts are inert.
+    generation: AtomicU64,
+    /// Clock origin for the silence watchdog.
+    born: Instant,
+    /// `born`-relative millisecond of the last audio frame received.
+    last_audio_ms: AtomicU64,
+}
+
+impl Shared {
+    fn new(url: String, volume_percent: u32) -> Self {
+        Self {
+            url,
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            audible: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            reconnects: AtomicU32::new(0),
+            underruns: AtomicU32::new(0),
+            volume: AtomicU32::new(volume_percent.min(100)),
+            generation: AtomicU64::new(0),
+            born: Instant::now(),
+            last_audio_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn queued(&self) -> usize {
+        lock(&self.queue).len()
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn stats(&self) -> EngineStats {
+        EngineStats {
+            buffer_secs: self.queued() as f32 / audio::SAMPLE_RATE as f32,
+            reconnects: self.reconnects.load(Ordering::SeqCst),
+            underruns: self.underruns.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// A running engine. Dropping it (or calling [`Engine::stop`]) winds it
+/// down promptly: the socket closes, no reconnect is left pending, and
+/// the audio thread exits.
+pub struct Engine {
+    shared: Arc<Shared>,
+    sender: Arc<Mutex<Option<WsSender>>>,
+}
+
+impl Engine {
+    /// Connect and start playing. Status and stats flow through the
+    /// sinks; `volume_percent` is the starting gain (0–100).
+    pub fn start(
+        url: String,
+        status_sink: StatusSink,
+        stats_sink: StatsSink,
+        volume_percent: u32,
+    ) -> Engine {
+        let shared = Arc::new(Shared::new(url, volume_percent));
+        let sender: Arc<Mutex<Option<WsSender>>> = Arc::new(Mutex::new(None));
+        // Wrap the sinks so a replaced engine cannot overwrite the
+        // status line of the engine that took its place.
+        let gate = shared.clone();
+        let post: StatusSink = Arc::new(move |status| {
+            if gate.alive.load(Ordering::SeqCst) {
+                status_sink(status);
+            }
+        });
+        let gate = shared.clone();
+        let post_stats: StatsSink = Arc::new(move |stats| {
+            if gate.alive.load(Ordering::SeqCst) {
+                stats_sink(stats);
+            }
+        });
+        post(EngineStatus::Connecting);
+
+        audio::spawn(shared.clone(), post.clone(), post_stats);
+        supervisor::spawn(shared.clone(), post, sender.clone());
+
+        Engine { shared, sender }
+    }
+
+    /// Set the playback gain (0–100 %); applies to the running engine
+    /// within one output buffer.
+    pub fn set_volume(&self, percent: u32) {
+        self.shared.volume.store(percent.min(100), Ordering::SeqCst);
+    }
+
+    /// Stop playback, close the connection, and cancel any pending
+    /// reconnect. Resetting the status line is the UI's job; this only
+    /// winds the machinery down.
+    pub fn stop(&mut self) {
+        self.shared.alive.store(false, Ordering::SeqCst);
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.finished.store(true, Ordering::SeqCst);
+        // Invalidate any callback still in flight from this engine.
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(sender) = lock(&self.sender).take() {
+            sender.close(1000, "");
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// How one connection attempt resolved, as reported to the supervisor.
+/// `Opened` is informational (it resets the backoff); the rest are
+/// terminal for the attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkKind {
+    Opened,
+    /// Clean end: `{"t":"end"}` or a close reason of `"ended"`/`"moved"`.
+    Ended,
+    /// The handshake was rejected: no stream is live (409).
+    NotLive,
+    /// Anything else: transport error, unexpected close, silence.
+    Dropped,
+}
+
+/// The connection supervisor: one thread that connects, watches the
+/// link, and reconnects according to the phase-2 rules until the
+/// stream ends cleanly or the user stops the engine.
+mod supervisor {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+    use std::time::{Duration, Instant};
+
+    use day_part_http::{Client, HttpError, Message, Request, WsSender};
+
+    use super::{
+        BACKOFF, EngineStatus, HANDSHAKE_TIMEOUT, LinkKind, Mutex, SILENCE_TIMEOUT_MS,
+        SUPERVISOR_TICK, Shared, StatusSink, WAITING_RETRY, lock, push_audio,
+    };
+
+    /// Events are tagged with the attempt's generation; a late event
+    /// from a replaced attempt is recognised and ignored.
+    type LinkEvent = (u64, LinkKind);
+
+    pub(super) fn spawn(
+        shared: Arc<Shared>,
+        post: StatusSink,
+        sender: Arc<Mutex<Option<WsSender>>>,
+    ) {
+        std::thread::spawn(move || run(shared, post, sender));
+    }
+
+    fn run(shared: Arc<Shared>, post: StatusSink, sender: Arc<Mutex<Option<WsSender>>>) {
+        let (events_tx, events_rx) = std::sync::mpsc::channel::<LinkEvent>();
+        let mut backoff_step = 0usize;
+        let mut first = true;
+        let mut waiting = false;
+        loop {
+            if shared.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if first {
+                first = false;
+            } else {
+                shared.reconnects.fetch_add(1, Ordering::SeqCst);
+            }
+            if !waiting {
+                post(EngineStatus::Connecting);
+            }
+            let (outcome, opened) = attempt(&shared, &post, &sender, &events_tx, &events_rx);
+            if shared.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            // A connection that opened resets the backoff: the next
+            // drop starts again from the shortest delay.
+            if opened {
+                backoff_step = 0;
+            }
+            match outcome {
+                LinkKind::Ended => {
+                    shared.ended.store(true, Ordering::SeqCst);
+                    break;
+                }
+                LinkKind::NotLive => {
+                    waiting = true;
+                    post(EngineStatus::Waiting);
+                    if !sleep_interruptible(&shared, WAITING_RETRY) {
+                        break;
+                    }
+                }
+                LinkKind::Dropped => {
+                    waiting = false;
+                    let delay = BACKOFF[backoff_step.min(BACKOFF.len() - 1)];
+                    backoff_step += 1;
+                    if !sleep_interruptible(&shared, delay) {
+                        break;
+                    }
+                }
+                // attempt() never resolves with the informational kind.
+                LinkKind::Opened => {}
+            }
+        }
+    }
+
+    /// Sleep in short slices so a user stop lands promptly. Returns
+    /// `false` when the sleep was cut short by a stop.
+    fn sleep_interruptible(shared: &Arc<Shared>, total: Duration) -> bool {
+        let deadline = Instant::now() + total;
+        loop {
+            if shared.stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(SUPERVISOR_TICK));
+        }
+    }
+
+    /// One connection attempt: start the handshake, then watch until
+    /// the link resolves (or a stop is requested). Returns the
+    /// resolution (never `Opened`) and whether the socket opened.
+    fn attempt(
+        shared: &Arc<Shared>,
+        post: &StatusSink,
+        sender: &Arc<Mutex<Option<WsSender>>>,
+        events_tx: &Sender<LinkEvent>,
+        events_rx: &Receiver<LinkEvent>,
+    ) -> (LinkKind, bool) {
+        let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let opened = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let client = Client::new();
+        {
+            let shared = shared.clone();
+            let post = post.clone();
+            let sender = sender.clone();
+            let events = events_tx.clone();
+            let opened = opened.clone();
+            client.websocket_async(Request::get(shared.url.clone()), move |result| {
+                if generation != shared.generation.load(Ordering::SeqCst) {
+                    // A zombie from a replaced attempt: close and go.
+                    if let Ok(socket) = result {
+                        socket.close(1000, "");
+                    }
+                    return;
+                }
+                match result {
+                    Ok(socket) => {
+                        opened.store(true, Ordering::SeqCst);
+                        *lock(&sender) = Some(socket.sender());
+                        post(EngineStatus::Buffering);
+                        let _ = events.send((generation, LinkKind::Opened));
+                        let read_shared = shared.clone();
+                        let read_events = events.clone();
+                        socket.read_async(move |message| {
+                            receive(&read_shared, generation, &read_events, message)
+                        });
+                    }
+                    Err(error) => {
+                        let kind = if matches!(error, HttpError::Status(409)) {
+                            LinkKind::NotLive
+                        } else {
+                            LinkKind::Dropped
+                        };
+                        let _ = events.send((generation, kind));
+                    }
+                }
+            });
+        }
+        let outcome = watch(shared, events_rx, generation, &opened, started);
+        let had_opened = opened.load(Ordering::SeqCst);
+        // Invalidate this attempt's callbacks before the next one, and
+        // close whatever is left of the socket.
+        shared.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(sender) = lock(sender).take() {
+            sender.close(1000, "");
+        }
+        drop(client);
+        (outcome, had_opened)
+    }
+
+    /// Watch one attempt: consume its events until a terminal kind
+    /// arrives, the user stops the engine, or a watchdog fires (a
+    /// handshake that never opens, an open socket gone silent).
+    fn watch(
+        shared: &Arc<Shared>,
+        events_rx: &Receiver<LinkEvent>,
+        generation: u64,
+        opened: &AtomicBool,
+        started: Instant,
+    ) -> LinkKind {
+        loop {
+            if shared.stop.load(Ordering::SeqCst) {
+                return LinkKind::Dropped;
+            }
+            match events_rx.recv_timeout(SUPERVISOR_TICK) {
+                Ok((event_generation, kind)) => {
+                    if event_generation != generation {
+                        continue;
+                    }
+                    if kind != LinkKind::Opened {
+                        return kind;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                // The senders live in this thread's own callbacks; a
+                // disconnect can only mean the attempt is beyond
+                // reporting, which a retry handles like any drop.
+                Err(RecvTimeoutError::Disconnected) => return LinkKind::Dropped,
+            }
+            if opened.load(Ordering::SeqCst) {
+                let quiet_for = shared
+                    .now_ms()
+                    .saturating_sub(shared.last_audio_ms.load(Ordering::SeqCst));
+                if quiet_for > SILENCE_TIMEOUT_MS {
+                    return LinkKind::Dropped;
+                }
+            } else if started.elapsed() > HANDSHAKE_TIMEOUT {
+                return LinkKind::Dropped;
+            }
+        }
+    }
+
+    /// One WebSocket message, handled on the transport's thread.
+    /// Returning `false` closes the socket.
+    fn receive(
+        shared: &Arc<Shared>,
+        generation: u64,
+        events: &Sender<LinkEvent>,
+        message: Option<Result<Message, HttpError>>,
+    ) -> bool {
+        if shared.stop.load(Ordering::SeqCst)
+            || generation != shared.generation.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        match message {
+            Some(Ok(Message::Binary(frame))) => {
+                shared
+                    .last_audio_ms
+                    .store(shared.now_ms(), Ordering::SeqCst);
+                push_audio(shared, &frame);
+                true
+            }
+            Some(Ok(Message::Text(text))) => {
+                // {"t":"end"} ends the stream. {"t":"move"} cannot
+                // occur while /api/stream/extend is disabled; if it
+                // ever arrives it still ends this room's stream, so
+                // it takes the same clean-end path.
+                if text.contains("\"end\"") || text.contains("\"move\"") {
+                    shared.ended.store(true, Ordering::SeqCst);
+                    let _ = events.send((generation, LinkKind::Ended));
+                    false
+                } else {
+                    true
+                }
+            }
+            Some(Ok(Message::Close { reason, .. })) => {
+                let ended =
+                    shared.ended.load(Ordering::SeqCst) || reason == "ended" || reason == "moved";
+                let kind = if ended {
+                    LinkKind::Ended
+                } else {
+                    LinkKind::Dropped
+                };
+                let _ = events.send((generation, kind));
+                false
+            }
+            Some(Err(_)) => {
+                let _ = events.send((generation, LinkKind::Dropped));
+                false
+            }
+            None => {
+                let kind = if shared.ended.load(Ordering::SeqCst) {
+                    LinkKind::Ended
+                } else {
+                    LinkKind::Dropped
+                };
+                let _ = events.send((generation, kind));
+                false
+            }
+        }
+    }
+}
+
+/// Decode one marker-framed message into the queue (protocol spec §4.1).
+fn push_audio(shared: &Arc<Shared>, frame: &[u8]) {
+    // Frames shorter than the marker plus one sample are dropped, and
+    // marker 0x02 is reserved and ignored; every other marker falls
+    // through to the audio chain, exactly as the reference client does.
+    if frame.len() < 2 || frame[0] == 0x02 {
+        return;
+    }
+    let payload = &frame[1..];
+    let mut queue = lock(&shared.queue);
+    queue.reserve(payload.len() / 2);
+    for pair in payload.as_chunks::<2>().0 {
+        queue.push_back(i16::from_le_bytes(*pair));
+    }
+    // Too far ahead of live: drop the oldest audio, keep the newest
+    // 2 s, and tell the player to resync (protocol spec §6.3).
+    if queue.len() > audio::MAX_QUEUED_SAMPLES {
+        let excess = queue.len() - audio::START_SAMPLES;
+        queue.drain(..excess);
+        shared.cut.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Soft clamp for the output path: identity inside the nominal range,
+/// bending smoothly toward ±2 beyond it, so a hot gained sample never
+/// clips flat (integer devices apply their final hard limit in the
+/// format conversion).
+fn soft_clamp(x: f32) -> f32 {
+    if x > 1.0 {
+        1.0 + (x - 1.0) / (1.0 + (x - 1.0))
+    } else if x < -1.0 {
+        -1.0 + (x + 1.0) / (1.0 - (x + 1.0))
+    } else {
+        x
+    }
+}
+
+/// The cpal output side: one thread owns the stream for the engine's
+/// whole life (reconnects do not rebuild it; the queue just starves
+/// and refills). A monitor loop on the same thread turns player state
+/// into status-line updates and periodic stats. The player itself is
+/// a continuous ring-buffer reader, so chunk boundaries never need
+/// the per-chunk edge fades the web listener applies to its separately
+/// scheduled buffers — samples simply flow through. The only
+/// discontinuities are underruns and live-resync cuts, and those get
+/// a short decay-and-fade treatment in the player.
+mod audio {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+    use super::{EngineStatus, Shared, StatsSink, StatusSink, lock, soft_clamp};
+
+    /// Source format (protocol spec §5): PCM16LE, mono.
+    pub(super) const SAMPLE_RATE: u32 = 48_000;
+    /// Queued samples before playback first starts (spec §6.3: 2.0 s).
+    pub(super) const START_SAMPLES: usize = SAMPLE_RATE as usize * 2;
+    /// Queued samples before playback resumes after an underrun (1.0 s).
+    const RESUME_SAMPLES: usize = SAMPLE_RATE as usize;
+    /// Queued audio beyond this is dropped (spec §6.3: the >4 s resync).
+    pub(super) const MAX_QUEUED_SAMPLES: usize = SAMPLE_RATE as usize * 4;
+    /// Fade-in length when playback (re)starts, in output samples.
+    const FADE_SAMPLES: f32 = 256.0;
+    /// Tail-decay length when the sound cuts out, in output samples.
+    const TAIL_SAMPLES: usize = 128;
+    /// Source samples the player pulls from the queue per refill.
+    const REFILL_SAMPLES: usize = 8192;
+    /// Monitor cadence for status changes.
+    const MONITOR_TICK: Duration = Duration::from_millis(50);
+    /// Monitor ticks between stats reports (5 × 50 ms = 250 ms).
+    const STATS_EVERY_TICKS: u32 = 5;
+
+    /// Spawn the audio thread: build the output stream, play it, and
+    /// monitor until the engine winds down.
+    pub(super) fn spawn(shared: Arc<Shared>, post: StatusSink, post_stats: StatsSink) {
+        std::thread::spawn(move || run(shared, post, post_stats));
+    }
+
+    fn run(shared: Arc<Shared>, post: StatusSink, post_stats: StatsSink) {
+        let stream = match build_stream(&shared, &post) {
+            Ok(stream) => stream,
+            Err(message) => {
+                post(EngineStatus::Error(message));
+                shared.stop.store(true, Ordering::SeqCst);
+                shared.finished.store(true, Ordering::SeqCst);
+                return;
+            }
+        };
+        if let Err(error) = stream.play() {
+            post(EngineStatus::Error(format!("audio start failed: {error}")));
+            shared.stop.store(true, Ordering::SeqCst);
+            shared.finished.store(true, Ordering::SeqCst);
+            return;
+        }
+        let mut was_audible = false;
+        let mut ticks: u32 = 0;
+        loop {
+            if shared.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let audible = shared.audible.load(Ordering::SeqCst);
+            if audible != was_audible {
+                was_audible = audible;
+                post(if audible {
+                    EngineStatus::Playing
+                } else {
+                    EngineStatus::Buffering
+                });
+            }
+            ticks += 1;
+            if ticks.is_multiple_of(STATS_EVERY_TICKS) {
+                post_stats(shared.stats());
+            }
+            // An ended stream finishes once everything queued has played.
+            if shared.ended.load(Ordering::SeqCst) && !audible && shared.queued() == 0 {
+                post_stats(shared.stats());
+                post(EngineStatus::Ended);
+                shared.finished.store(true, Ordering::SeqCst);
+                shared.stop.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(MONITOR_TICK);
+        }
+        drop(stream);
+    }
+
+    fn build_stream(shared: &Arc<Shared>, post: &StatusSink) -> Result<cpal::Stream, String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| "no output device".to_string())?;
+        let supported = device
+            .default_output_config()
+            .map_err(|error| format!("output config: {error}"))?;
+        let format = supported.sample_format();
+        let config = supported.config();
+        let channels = usize::from(config.channels).max(1);
+        let step = f64::from(SAMPLE_RATE) / f64::from(config.sample_rate);
+        let err_shared = shared.clone();
+        let err_post = post.clone();
+        let err_fn = move |error: cpal::StreamError| {
+            err_post(EngineStatus::Error(format!("audio stream: {error}")));
+            err_shared.stop.store(true, Ordering::SeqCst);
+            err_shared.finished.store(true, Ordering::SeqCst);
+        };
+        let mut player = Player::new(shared.clone(), step);
+        let stream = match format {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                &config,
+                move |data: &mut [f32], _| fill(&mut player, data, channels, |v| v),
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_output_stream(
+                &config,
+                move |data: &mut [i16], _| {
+                    fill(&mut player, data, channels, |v| {
+                        (v.clamp(-1.0, 1.0) * 32_767.0) as i16
+                    })
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::U16 => device.build_output_stream(
+                &config,
+                move |data: &mut [u16], _| {
+                    fill(&mut player, data, channels, |v| {
+                        ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65_535.0) as u16
+                    })
+                },
+                err_fn,
+                None,
+            ),
+            other => return Err(format!("unsupported sample format {other:?}")),
+        }
+        .map_err(|error| format!("audio build: {error}"))?;
+        Ok(stream)
+    }
+
+    /// Fill one output buffer, frame by frame; the mono value is written
+    /// to every channel of the frame.
+    fn fill<T: Copy>(
+        player: &mut Player,
+        data: &mut [T],
+        channels: usize,
+        convert: impl Fn(f32) -> T,
+    ) {
+        if player.shared.cut.swap(false, Ordering::SeqCst) {
+            player.resync();
+        }
+        // Refresh the gain once per buffer: slider movements land
+        // within a few milliseconds, with no per-sample atomic load.
+        player.volume = f32::from(player.shared.volume_percent()) / 100.0;
+        for frame in data.chunks_mut(channels) {
+            let value = convert(player.next_out());
+            for slot in frame.iter_mut() {
+                *slot = value;
+            }
+        }
+    }
+
+    /// The pull side of the jitter buffer: a resampling reader over the
+    /// shared queue. While `draining` is false it emits silence and
+    /// waits for the queue to reach the (re)start threshold.
+    struct Player {
+        shared: Arc<Shared>,
+        /// Source samples on hand, converted to f32 (`value / 32768`).
+        stash: VecDeque<f32>,
+        /// Resampler endpoints and fractional phase.
+        cur: f32,
+        nxt: f32,
+        frac: f64,
+        step: f64,
+        /// Currently draining the queue (vs. buffering silence).
+        draining: bool,
+        /// Queued samples required before draining (re)starts.
+        needed: usize,
+        /// Fade-in gain, 0..=1.
+        gain: f32,
+        /// Volume gain, 0..=1, refreshed per output buffer.
+        volume: f32,
+        /// Last emitted sample, and the tail-decay samples left.
+        last: f32,
+        tail_left: usize,
+    }
+
+    impl Player {
+        fn new(shared: Arc<Shared>, step: f64) -> Self {
+            let volume = f32::from(shared.volume_percent()) / 100.0;
+            Self {
+                shared,
+                stash: VecDeque::new(),
+                cur: 0.0,
+                nxt: 0.0,
+                frac: 0.0,
+                step,
+                draining: false,
+                needed: START_SAMPLES,
+                gain: 0.0,
+                volume,
+                last: 0.0,
+                tail_left: 0,
+            }
+        }
+
+        /// The queue was trimmed back to live: drop what is on hand and
+        /// restart cleanly from the newest audio, decaying the last
+        /// value instead of jumping.
+        fn resync(&mut self) {
+            self.stash.clear();
+            self.cur = 0.0;
+            self.nxt = 0.0;
+            self.frac = 0.0;
+            self.gain = 0.0;
+            self.needed = RESUME_SAMPLES;
+            if self.draining {
+                self.draining = false;
+                self.shared.audible.store(false, Ordering::SeqCst);
+                self.tail_left = TAIL_SAMPLES;
+            }
+        }
+
+        fn pop_src(&mut self) -> Option<f32> {
+            if self.stash.is_empty() {
+                let mut queue = lock(&self.shared.queue);
+                let take = queue.len().min(REFILL_SAMPLES);
+                self.stash.reserve(take);
+                for sample in queue.drain(..take) {
+                    self.stash.push_back(f32::from(sample) / 32_768.0);
+                }
+            }
+            self.stash.pop_front()
+        }
+
+        /// Begin draining if enough audio is queued. An ended stream
+        /// plays out whatever remains, however little that is.
+        fn try_start(&mut self) -> bool {
+            let queued = self.shared.queued() + self.stash.len();
+            let ended = self.shared.ended.load(Ordering::SeqCst);
+            if queued < self.needed && !(ended && queued > 0) {
+                return false;
+            }
+            self.cur = self.pop_src().unwrap_or(0.0);
+            self.nxt = self.pop_src().unwrap_or(self.cur);
+            self.frac = 0.0;
+            self.draining = true;
+            self.shared.audible.store(true, Ordering::SeqCst);
+            true
+        }
+
+        /// Produce one output sample (before the format conversion).
+        fn next_out(&mut self) -> f32 {
+            if self.tail_left > 0 {
+                self.tail_left -= 1;
+                let value = self.last * (self.tail_left as f32 / TAIL_SAMPLES as f32);
+                self.last = value;
+                return value;
+            }
+            if !self.draining && !self.try_start() {
+                self.last = 0.0;
+                return 0.0;
+            }
+            let raw = self.step_resampler();
+            if self.gain < 1.0 {
+                self.gain = (self.gain + 1.0 / FADE_SAMPLES).min(1.0);
+            }
+            let value = soft_clamp(raw * self.gain * self.volume);
+            self.last = value;
+            value
+        }
+
+        /// One linearly interpolated source sample; running dry is the
+        /// underrun: stop draining, ask for a fresh buffer, count it,
+        /// and let the following samples decay the last value to
+        /// silence.
+        fn step_resampler(&mut self) -> f32 {
+            let out = self.cur + (self.nxt - self.cur) * self.frac as f32;
+            self.frac += self.step;
+            let mut fed = true;
+            while self.frac >= 1.0 {
+                self.frac -= 1.0;
+                self.cur = self.nxt;
+                match self.pop_src() {
+                    Some(sample) => self.nxt = sample,
+                    None => {
+                        fed = false;
+                        break;
+                    }
+                }
+            }
+            if !fed {
+                self.draining = false;
+                self.shared.audible.store(false, Ordering::SeqCst);
+                self.needed = RESUME_SAMPLES;
+                self.gain = 0.0;
+                self.tail_left = TAIL_SAMPLES;
+                self.shared.underruns.fetch_add(1, Ordering::SeqCst);
+            }
+            out
+        }
+    }
+}
+
+impl Shared {
+    /// The current volume as a `u16` percent, for the player's
+    /// per-buffer gain refresh.
+    fn volume_percent(&self) -> u16 {
+        u16::try_from(self.volume.load(Ordering::SeqCst)).unwrap_or(100)
+    }
+}

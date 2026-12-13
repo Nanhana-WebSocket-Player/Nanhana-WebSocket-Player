@@ -3,8 +3,8 @@
 
 # The site's address. For GitHub Pages: https://<owner>.github.io/<repository>, with the
 # repository's name spelled exactly as GitHub spells it.
-host = "https://example.github.io/Nanhana-WebSocket-Player"
-locales = ["en", "fr"]
+host = "https://nanhana-websocket-player.github.io/Nanhana-WebSocket-Player"
+locales = ["en", "ja", "ko", "zh-Hant"]
 
 # Optional settings, for example:
 # accent-color = "#3B82F6"

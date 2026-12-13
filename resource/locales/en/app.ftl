@@ -1,41 +1,32 @@
-# All app-owned UI text. Settings and About labels come from Day's catalog.
 app_title = Nanhana! WebSocket Player
-nav_welcome = Welcome
-nav_items = Items
-
-welcome_title = Welcome to Day
-welcome_body =
-    A small starting point for your next app.
-
-    Open [**Items**](#items) to add and edit an item, or visit [**Settings**](#settings) to change the appearance and language.
-
-    Make it your own with the guides at [daybrite.dev](https://daybrite.dev).
-
-menu_file = File
-menu_edit = Edit
-cmd_add = New Item
+nav_servers = Servers
+nav_channels = Channels
+nav_player = Player
+open_server = Open server
+open_channel = Open channel
+cmd_favorite = Favorite
 cmd_delete = Delete
-cmd_find = Find
-
-items_empty = No items yet. Add your first item.
-item_none = Select an item to edit.
-item_untitled = Untitled
-field_name = Name
-field_name_hint = Name this item…
-field_done = Done
-field_kind = Type
-field_tint = Color
-kind_note = Note
-kind_idea = Idea
-kind_todo = To-do
-tint_blue = Blue
-tint_green = Green
-tint_orange = Orange
-tint_purple = Purple
-
-search_items = Search items
-search_empty = No items match the search.
-show_done = Show completed items
-cmd_mark_done = Mark as Done
-cmd_mark_not_done = Mark as Not Done
-undo_move = Move
+add_server_label = Add a server
+add_server_hint = https://example.com
+cmd_add_server = Add Server
+channels_empty = No channels.
+channel_live = Live · { $listeners } listening
+channel_offline = Offline
+cmd_refresh = Refresh
+cmd_play = Play
+cmd_stop = Stop
+state_loading = Loading…
+state_error = Error — { $detail }
+engine_state_idle = Idle
+engine_state_connecting = Connecting…
+engine_state_waiting = Waiting for the stream…
+engine_state_buffering = Buffering…
+engine_state_playing = Playing
+engine_state_ended = Stream ended
+engine_state_error = Error — { $detail }
+engine_readouts = Buffer: { $buffer } s · Reconnects: { $reconnects } · Underruns: { $underruns }
+volume_label = Volume
+volume_percent = { $percent }%
+sleep_label = Sleep timer
+sleep_off = Off
+sleep_minutes = { $minutes } min

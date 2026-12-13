@@ -30,6 +30,10 @@ day-piece-settings = { version = "0.*" }
 day-piece-appfair = "0.*"
 # The items are saved as JSON in the preferences (src/model.rs).
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The listen protocol over HTTP/WebSocket, and PCM playback.
+day-part-http = "0.*"
+cpal = "0.17"
 
 [build-dependencies]
 day-build = { version = "0.*" }

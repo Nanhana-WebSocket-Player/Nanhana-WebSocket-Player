@@ -1,37 +1,46 @@
-# The App Store and Google Play listing, also shown on the app's website:
-# https://daybrite.dev/docs/how-to/app-store-submissions#prepare-the-listing
-# `day store stage` writes what each store expects, and `day lint` checks the stores' limits.
-
+# The App Store and Google Play listing.
 [storefront.submission-info]
-# contact-email = "support@example.com" # where a store reviewer writes back
-# review-notes = "How to exercise the app, for the store reviewer."
 
 [storefront.metadata]
-name = "Nanhana! WebSocket Player" # ≤30, the App Store name and Play title
-subtitle = "TODO: 30 characters, App Store"
-short = "TODO: one sentence, up to 80 characters, shown in Google Play search results."
-description = """
-TODO: what Nanhana! WebSocket Player does and who it is for. Lead with the sentence that would make someone
-install it; both stores show the first few lines before a "more" fold.
-"""
-keywords = ["todo", "comma", "separated"] # App Store only; ≤100 characters joined
-release-notes = """
-TODO: what changed in this version, up to 500 characters.
-"""
-privacy-url = "https://example.com/privacy" # the App Store requires one
-
-# The dayscript screenshots each listing shows, by `screenshot:` step name:
-# [storefront.ios-uikit.apple-app-store.screenshots]
-# iphone = ["welcome", "list", { name = "editor", theme = "dark" }]
-
-[storefront.metadata.fr]
 name = "Nanhana! WebSocket Player"
-subtitle = "TODO: 30 characters, App Store"
-short = "TODO: one sentence, up to 80 characters, shown in Google Play search results."
+subtitle = "Listen to live voice rooms"
+short = "A listen-only player for live voice communities."
 description = """
-TODO: what Nanhana! WebSocket Player does and who it is for. Lead with the sentence that would make someone
-install it; both stores show the first few lines before a "more" fold.
+Nanhana! WebSocket Player plays live voice streams from small communities that speak the open listen protocol. Nanhana! is included by default; add other servers by URL. See live channels and listener counts, pin favorites, and fall asleep with the sleep timer. No comments, no ads, no tracking.
 """
-keywords = ["todo", "comma", "separated"]
-release-notes = "TODO: what changed in this version, up to 500 characters."
-privacy-url = "https://example.com/privacy"
+keywords = ["voice", "live", "streaming", "websocket", "radio"]
+release-notes = "First release."
+privacy-url = "https://nanhana.nanhana.workers.dev/privacy"
+
+[storefront.metadata.ja]
+name = "なんはな！WebSocketプレイヤー"
+subtitle = "音声配信を聴くアプリ"
+short = "音声配信コミュニティの聴く専用プレイヤー。"
+description = """
+なんはな！WebSocketプレイヤーは、公開された視聴プロトコルに対応した小さなコミュニティの音声配信を聴くためのアプリです。なんはな！が最初から入っていて、他のサーバーもURLで追加できます。配信状態とリスナー数の表示、お気に入り、スリープタイマー付き。コメント・広告・解析はありません。
+"""
+keywords = ["voice", "live", "streaming", "websocket", "radio"]
+release-notes = "First release."
+privacy-url = "https://nanhana.nanhana.workers.dev/privacy"
+
+[storefront.metadata.ko]
+name = "난하나! WebSocket 플레이어"
+subtitle = "음성 방송 듣기"
+short = "음성 방송 커뮤니티 전용 청취 플레이어."
+description = """
+난하나! WebSocket 플레이어는 공개 청취 프로토콜을 지원하는 작은 커뮤니티의 음성 방송을 듣는 앱입니다. 난하나!가 기본으로 포함되어 있으며 다른 서버도 URL로 추가할 수 있습니다. 방송 상태와 청취자 수 표시, 즐겨찾기, 취침 타이머를 지원합니다. 댓글·광고·추적은 없습니다.
+"""
+keywords = ["voice", "live", "streaming", "websocket", "radio"]
+release-notes = "First release."
+privacy-url = "https://nanhana.nanhana.workers.dev/privacy"
+
+[storefront.metadata.zh-Hant]
+name = "Nanhana! WebSocket 播放器"
+subtitle = "收聽語音直播"
+short = "語音直播社群的專用收聽播放器。"
+description = """
+Nanhana! WebSocket 播放器用於收聽支援公開收聽協定的小型社群語音直播。內建 Nanhana!，也可透過 URL 新增其他伺服器。顯示直播狀態與收聽人數，支援我的最愛與睡眠計時器。沒有留言、廣告與追蹤。
+"""
+keywords = ["voice", "live", "streaming", "websocket", "radio"]
+release-notes = "First release."
+privacy-url = "https://nanhana.nanhana.workers.dev/privacy"

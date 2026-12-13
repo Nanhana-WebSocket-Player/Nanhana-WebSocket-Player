@@ -1,171 +1,230 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! The pages: Welcome, the item list, and the item editor.
+//! The three screens: server list, channel list, player.
 
-use crate::model::{ItemFields, Kind, SHOW_DONE, Scene, Tint, display_name};
+use crate::engine::EngineStatus;
+use crate::model::{LoadState, Scene, ServerEntryFields};
 use crate::res;
 use day::prelude::*;
 
-/// The opening page: the app mark, a greeting, and Markdown prose from the catalog, whose
-/// `#items` and `#settings` links navigate to those routes.
-pub(crate) fn welcome() -> impl Piece {
-    // Scrolls only when the window is too short for it, such as a phone turned sideways.
+/// Server list: favorites pinned first, add by URL, delete.
+pub(crate) fn servers() -> impl Piece {
+    let scene = Scene::ambient();
+    // Servers fetched off-thread arrive here and join the store.
+    bind(
+        move || scene.pending_server.get(),
+        move |pending: &Option<crate::model::ServerEntry>| {
+            if let Some(mut entry) = pending.clone() {
+                entry.id = scene.servers.next_key();
+                scene.servers.push(entry);
+                scene.new_server_url.set(String::new());
+                scene.pending_server.set(None);
+            }
+        },
+    );
     scroll(
         column((
-            spacer(),
-            // Decorative art stays out of the accessibility tree: https://daybrite.dev/docs/how-to/accessibility
-            vector(res::vectors::app_mark)
-                .decorative()
-                .frame(132.0, 132.0)
-                .corner_radius(30.0)
-                .id(day::id!(welcome_mark)),
-            label(res::str::welcome_title())
+            label(res::str::nav_servers())
                 .font(Font::LargeTitle)
                 .a11y(|a| a.role(Role::Heading(1)))
-                .align(TextAlign::Center)
-                .id(day::id!(welcome_title)),
-            label(res::str::welcome_body())
-                .markdown()
-                .align(TextAlign::Center)
-                .max_width(440.0)
-                .id(day::id!(welcome_body)),
-            spacer(),
+                .id(day::id!(servers_title)),
+            keyed(
+                move || Some(scene.server_keys()),
+                move |keys| {
+                    let rows: Vec<AnyPiece> = keys
+                        .iter()
+                        .map(|&id| {
+                            let entry = scene.servers.elem(id);
+                            let name = entry.name().peek();
+                            let favorite = entry.favorite().peek();
+                            row((
+                                button(if favorite {
+                                    format!("★ {name}")
+                                } else {
+                                    name.clone()
+                                })
+                                .action(move || scene.select_server(id))
+                                .a11y(|a| a.label(res::str::open_server()))
+                                .id(day::id!(server_open)),
+                                button(res::str::cmd_favorite())
+                                    .action(move || scene.toggle_favorite(id))
+                                    .id(day::id!(server_favorite)),
+                                button(res::str::cmd_delete())
+                                    .action(move || scene.remove_server(id))
+                                    .id(day::id!(server_delete)),
+                            ))
+                            .spacing(Space::S)
+                            .any()
+                        })
+                        .collect();
+                    column(rows).spacing(Space::S)
+                },
+            ),
+            labeled(
+                res::str::add_server_label(),
+                text_field(scene.new_server_url)
+                    .placeholder(res::str::add_server_hint())
+                    .id(day::id!(add_server_field)),
+            ),
+            button(res::str::cmd_add_server())
+                .action(move || crate::api::add_server(scene))
+                .id(day::id!(add_server_button)),
+            label(move || match scene.add_server_state.get() {
+                LoadState::Loading => res::str::state_loading().format(),
+                LoadState::Error(detail) => res::str::state_error(detail).format(),
+                _ => String::new(),
+            })
+            .id(day::id!(add_server_state)),
         ))
-        .spacing(Space::L)
-        // Fill the pane before padding it, so the column centers in the whole pane.
-        .grow(Dimension::Both)
-        .padding(Space::XL),
+        .spacing(Space::M)
+        .padding(Space::L),
     )
 }
 
-/// The item list: a native list of the items matching the search, whose selection, reordering,
-/// swipe and delete gestures and context menu work on the scene's items.
-pub(crate) fn item_list() -> impl Piece {
+/// Channel list for the selected server, refreshed by polling.
+pub(crate) fn channels() -> impl Piece {
     let scene = Scene::ambient();
-    // The Done command a row's context menu and its leading swipe share.
-    let done_label = move |id: u64| {
-        if scene.items.elem(id).done().peek() {
-            res::str::cmd_mark_not_done()
-        } else {
-            res::str::cmd_mark_done()
-        }
-    };
-    // Rows are recycled, so each one reads its current item through `slot`. A list item is the
-    // platform's own row: its fonts, icon size, check mark and spacing.
-    list(
-        scene.items.rows(move || scene.visible_keys()),
-        move |slot| {
-            list_item(move || display_name(slot.name().read()))
-                .icon(move || slot.kind().read().icon())
-                .icon_tint(move || slot.tint().read().color())
-                .checked(move || slot.done().read())
-                .context_menu(move || {
-                    let id = slot.key();
-                    vec![
-                        menu_item(done_label(id)).action(move || scene.toggle_done(id)),
-                        menu_item(res::str::cmd_delete()).action(move || scene.remove(id)),
-                    ]
-                })
+    scroll(
+        column((
+            label(res::str::nav_channels())
+                .font(Font::LargeTitle)
+                .a11y(|a| a.role(Role::Heading(1)))
+                .id(day::id!(channels_title)),
+            label(move || match scene.channels_state.get() {
+                LoadState::Loading => res::str::state_loading().format(),
+                LoadState::Error(detail) => res::str::state_error(detail).format(),
+                LoadState::Ready if scene.channels.get().is_empty() => {
+                    res::str::channels_empty().format()
+                }
+                _ => String::new(),
+            })
+            .id(day::id!(channels_state)),
+            keyed(
+                move || Some(scene.channels.get()),
+                move |channels| {
+                    let rows: Vec<AnyPiece> = channels
+                        .iter()
+                        .map(|channel| {
+                            let channel = channel.clone();
+                            let status = if channel.live {
+                                res::str::channel_live(channel.listeners.to_string()).format()
+                            } else {
+                                res::str::channel_offline().format()
+                            };
+                            let detail = match (&channel.host, &channel.title) {
+                                (Some(host), Some(title)) => format!("{host} — {title}"),
+                                (Some(host), None) => host.clone(),
+                                (None, Some(title)) => title.clone(),
+                                (None, None) => String::new(),
+                            };
+                            column((
+                                button(format!("{} · {}", channel.name, status))
+                                    .action(move || scene.open_channel(&channel))
+                                    .a11y(|a| a.label(res::str::open_channel()))
+                                    .id(day::id!(channel_open)),
+                                label(detail).secondary(),
+                            ))
+                            .spacing(Space::XS)
+                            .any()
+                        })
+                        .collect();
+                    column(rows).spacing(Space::S)
+                },
+            ),
+            button(res::str::cmd_refresh())
+                .action(move || crate::api::refresh_channels(scene))
+                .id(day::id!(channels_refresh)),
+        ))
+        .spacing(Space::M)
+        .padding(Space::L),
+    )
+}
+
+/// Player: play/stop, volume, sleep timer, status readouts.
+pub(crate) fn player() -> impl Piece {
+    let scene = Scene::ambient();
+    // Mirror the volume slider into the running engine.
+    bind(
+        move || scene.volume.get(),
+        move |value: &f64| {
+            let percent = value.round().clamp(0.0, 100.0) as u32;
+            if let Some(engine) = crate::model::lock(scene.engine).as_ref() {
+                engine.set_volume(percent);
+            }
         },
-    )
-    // Shown in place of the rows while there are none.
-    .empty(move || {
-        label(move || {
-            if scene.query.get().is_empty() {
-                res::str::items_empty().format()
-            } else {
-                res::str::search_empty().format()
-            }
-        })
-        .secondary()
-        .padding(Space::L)
-        .id(day::id!(items_empty))
-    })
-    .selection(scene.selected)
-    // Rows map to the store's order only while nothing is filtered out.
-    .reorderable(
-        Reorder::new(move |from, to| {
-            scene.items.move_row(from, to);
-        })
-        .enabled(move || scene.query.get().is_empty() && SHOW_DONE.signal().get()),
-    )
-    .swipe_leading(move |row| {
-        let id = scene.key_at(row);
-        id.map(|id| {
-            swipe_action(done_label(id))
-                .symbol(Symbol::Check)
-                .action(move || scene.toggle_done(id))
-        })
-        .into_iter()
-        .collect()
-    })
-    .deletable(
-        Delete::new(move |row| {
-            if let Some(id) = scene.key_at(row) {
-                scene.remove(id);
-            }
-        })
-        .label(res::str::cmd_delete()),
-    )
-    .a11y(|a| a.label(res::str::nav_items()))
-    .id(day::id!(item_list))
-    .grow(Dimension::Both)
-    // The window toolbar holds the field on desktop; a phone shows it with the list.
-    .searchable(Search::new(scene.query).prompt(res::str::search_items()))
-    .toolbar(
-        toolbar_button(day::id!(tb_add), res::str::cmd_add())
-            .icon(Symbol::Add)
-            .tooltip(res::str::cmd_add())
-            .placement(ToolbarPlacement::Primary)
-            .action(move || scene.new_item()),
-    )
-}
-
-/// The editor: native form controls bound to the selected item's fields.
-/// <https://daybrite.dev/docs/explanation/reactivity>
-pub(crate) fn editor() -> impl Piece {
-    let scene = Scene::ambient();
-    column((
-        when(
-            move || scene.selected.get().is_none(),
-            || label(res::str::item_none()).secondary().padding(Space::XL),
-        ),
-        // A new key rebuilds the form, so its bindings always edit the selected item.
-        keyed(
-            move || scene.selected.get(),
-            move |&id| {
-                let item = scene.items.elem(id);
-                form((section((
-                    labeled(
-                        res::str::field_name(),
-                        text_field(item.name())
-                            .placeholder(res::str::field_name_hint())
-                            .id(day::id!(field_name)),
-                    ),
-                    labeled(
-                        res::str::field_done(),
-                        toggle(item.done()).id(day::id!(field_done)),
-                    ),
-                    labeled(
-                        res::str::field_kind(),
-                        picker(item.kind(), Kind::options())
-                            .segmented()
-                            .id(day::id!(field_kind)),
-                    ),
-                    labeled(
-                        res::str::field_tint(),
-                        picker(item.tint(), Tint::options()).id(day::id!(field_tint)),
-                    ),
-                )),))
-                .padding(Space::L)
-            },
-        ),
-    ))
-    .grow(Dimension::Both)
-    .toolbar(
-        toolbar_button(day::id!(tb_delete), res::str::cmd_delete())
-            .icon(Symbol::Delete)
-            .tooltip(res::str::cmd_delete())
-            .enabled(move || scene.selected.get().is_some())
-            .action(move || scene.delete_selected()),
+    );
+    scroll(
+        column((
+            label(move || scene.selected_channel_name.get())
+                .font(Font::LargeTitle)
+                .a11y(|a| a.role(Role::Heading(1)))
+                .id(day::id!(player_title)),
+            row((
+                button(res::str::cmd_play())
+                    .action(move || scene.play())
+                    .id(day::id!(play_button)),
+                button(res::str::cmd_stop())
+                    .action(move || scene.stop_engine())
+                    .id(day::id!(stop_button)),
+            ))
+            .spacing(Space::S),
+            label(move || {
+                match scene.engine_status.get() {
+                    EngineStatus::Idle => res::str::engine_state_idle(),
+                    EngineStatus::Connecting => res::str::engine_state_connecting(),
+                    EngineStatus::Waiting => res::str::engine_state_waiting(),
+                    EngineStatus::Buffering => res::str::engine_state_buffering(),
+                    EngineStatus::Playing => res::str::engine_state_playing(),
+                    EngineStatus::Ended => res::str::engine_state_ended(),
+                    EngineStatus::Error(detail) => res::str::engine_state_error(detail),
+                }
+                .format()
+            })
+            .id(day::id!(player_state)),
+            label(move || {
+                let stats = scene.engine_stats.get();
+                res::str::engine_readouts(res::str::EngineReadouts {
+                    buffer: format!("{:.1}", stats.buffer_secs),
+                    reconnects: stats.reconnects.to_string(),
+                    underruns: stats.underruns.to_string(),
+                })
+                .format()
+            })
+            .secondary()
+            .id(day::id!(player_stats)),
+            label(res::str::volume_label()).id(day::id!(volume_label)),
+            row((
+                slider(scene.volume)
+                    .range(0.0..=100.0)
+                    .step(5.0)
+                    .a11y(|a| a.label(res::str::volume_label()))
+                    .id(day::id!(volume_slider)),
+                label(move || {
+                    res::str::volume_percent(format!("{}", scene.volume.get().round() as i64))
+                        .format()
+                })
+                .id(day::id!(volume_value)),
+            ))
+            .spacing(Space::S),
+            label(res::str::sleep_label()).id(day::id!(sleep_label)),
+            row((
+                slider(scene.sleep_minutes)
+                    .range(0.0..=120.0)
+                    .step(5.0)
+                    .a11y(|a| a.label(res::str::sleep_label()))
+                    .id(day::id!(sleep_slider)),
+                label(move || {
+                    let minutes = scene.sleep_minutes.get().round() as i64;
+                    if minutes == 0 {
+                        res::str::sleep_off().format()
+                    } else {
+                        res::str::sleep_minutes(minutes.to_string()).format()
+                    }
+                })
+                .id(day::id!(sleep_value)),
+            ))
+            .spacing(Space::S),
+        ))
+        .spacing(Space::M)
+        .padding(Space::L),
     )
 }
