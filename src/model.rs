@@ -81,6 +81,7 @@ const SERVERS_KEY: &str = "app.servers";
 
 static ENGINE_SLOT: Mutex<Option<Engine>> = Mutex::new(None);
 static SLEEP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(not(target_arch = "wasm32"))]
 static POLLER_STARTED: std::sync::Once = std::sync::Once::new();
 /// Base URL the polling thread refreshes (mirrors the selection).
 pub(crate) static POLL_BASE: Mutex<String> = Mutex::new(String::new());
@@ -117,19 +118,25 @@ impl Ambient for Scene {
         };
         *lock(&POLL_BASE) = DEFAULT_SERVER_URL.into();
         crate::api::refresh_channels(scene);
-        let channels = scene.channels.setter();
-        let state = scene.channels_state.setter();
-        POLLER_STARTED.call_once(move || {
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(10));
-                    let base = lock(&POLL_BASE).clone();
-                    if !base.is_empty() {
-                        crate::api::fetch_channels(base, channels, state);
+        // wasm32 has no threads: the web build refreshes once at startup
+        // (and on server switch) instead of polling. Spawning here panicked
+        // the whole app on web-dom.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let channels = scene.channels.setter();
+            let state = scene.channels_state.setter();
+            POLLER_STARTED.call_once(move || {
+                std::thread::spawn(move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                        let base = lock(&POLL_BASE).clone();
+                        if !base.is_empty() {
+                            crate::api::fetch_channels(base, channels, state);
+                        }
                     }
-                }
+                });
             });
-        });
+        }
         scene
     }
 }
@@ -228,6 +235,9 @@ impl Scene {
             return;
         }
         let status = self.engine_status.setter();
+        #[cfg(target_arch = "wasm32")]
+        let _ = status;
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(minutes * 60));
             if SLEEP_GEN.load(std::sync::atomic::Ordering::SeqCst) == generation {

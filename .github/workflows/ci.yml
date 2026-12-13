@@ -63,7 +63,7 @@ jobs:
       preflight-checks: fmt, clippy, test
       # cpal's Linux backend builds alsa-sys, which needs the ALSA headers.
       target-packages: |
-        linux-gtk, linux-qt: libasound2-dev
+        linux-gtk: libasound2-dev
       # The web build, served from this repository's GitHub Pages on a push to the default branch
       # and on a version tag, with the project site website/site.toml describes around it. Set
       # Settings → Pages → Source to "GitHub Actions" once, and allow `v*` tags under

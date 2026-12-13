@@ -6,7 +6,11 @@ schema = 1
 id = "org.appfair.app.NanhanaWebSocketPlayer"
 title = "Nanhana! WebSocket Player"
 build = 1
-targets = ["ios-uikit", "android-material", "harmony-arkui", "macos-appkit", "macos-gtk", "macos-qt", "linux-gtk", "linux-qt", "windows-winui", "web-dom"]
+# Narrowed 2026-12-13: harmony-arkui (cpal has no Harmony host) and the extra
+# macOS/Linux toolkit variants are dropped until the core targets are green.
+# App Fair needs iOS + Android + web + one desktop; windows-winui and linux-gtk
+# cover desktop. Re-add variants later if wanted.
+targets = ["ios-uikit", "android-material", "windows-winui", "linux-gtk", "web-dom"]
 
 # The window's size and minimum size in points, for every platform with resizable windows.
 [window]
