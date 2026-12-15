@@ -50,14 +50,36 @@ const WAITING_RETRY: Duration = Duration::from_secs(10);
 /// A handshake that has not opened by now counts as a drop.
 #[cfg_attr(feature = "media", allow(dead_code))]
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// An open socket with no audio frame for this long counts as dropped
-/// (a live stream sends one frame every second; spec §10.6 leaves the
-/// interval unguaranteed, so the watchdog leaves generous room).
+/// An open socket with no audio frame for this long counts as dropped.
+/// Silence alone is *not* a drop: a host who mutes (or briefly
+/// disconnects and returns) simply stops sending frames while the
+/// session stays live, and the protocol spec (§6.2) tells clients to
+/// wait through silence on the same connection so audio resumes the
+/// moment the host unmutes. This watchdog therefore only catches a
+/// genuinely wedged socket, and leaves a full minute of legitimate
+/// mute before it fires. (It used to be 6 s, which dropped the
+/// connection on any mute longer than that.)
 #[cfg_attr(feature = "media", allow(dead_code))]
-const SILENCE_TIMEOUT_MS: u64 = 6_000;
+const SILENCE_TIMEOUT_MS: u64 = 60_000;
+
+/// Whether the silence watchdog fires: no audio frame for longer than
+/// [`SILENCE_TIMEOUT_MS`], measured from `last_audio_ms` (which is
+/// reset when a connection opens — see `Shared::note_link_opened`).
+#[cfg_attr(feature = "media", allow(dead_code))]
+fn silence_expired(now_ms: u64, last_audio_ms: u64) -> bool {
+    now_ms.saturating_sub(last_audio_ms) > SILENCE_TIMEOUT_MS
+}
 /// How often the connection supervisor wakes to check its flags.
 #[cfg_attr(feature = "media", allow(dead_code))]
 const SUPERVISOR_TICK: Duration = Duration::from_millis(100);
+/// Liveness ping cadence on the listen socket. The server records
+/// the last ping per connection and prunes pinging clients that go
+/// silent for 90 s (a half-open socket left behind by a network
+/// drop), so a reconnect replaces the stale connection instead of
+/// doubling the listener count and the audio traffic. The server
+/// answers `pong`, which the receive path ignores.
+#[cfg_attr(feature = "media", allow(dead_code))]
+const PING_INTERVAL: Duration = Duration::from_secs(25);
 
 /// Lock, riding out poisoning: every state behind these mutexes is plain
 /// data whose invariants a panicking holder cannot break halfway.
@@ -156,6 +178,19 @@ impl Shared {
 
     fn now_ms(&self) -> u64 {
         u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// A connection just opened: restart the silence watchdog's grace
+    /// period for this attempt. Without this, `last_audio_ms` still
+    /// holds the last frame of the *previous* connection, so a
+    /// reconnect after a silence drop (e.g. the host muted for a
+    /// while) was judged already-expired and torn down within one
+    /// supervisor tick — before the first one-second frame could
+    /// arrive. Every retry died the same way, so playback never
+    /// recovered on its own and only pressing play (a fresh engine)
+    /// brought the sound back.
+    fn note_link_opened(&self) {
+        self.last_audio_ms.store(self.now_ms(), Ordering::SeqCst);
     }
 
     fn stats(&self) -> EngineStats {
@@ -477,6 +512,14 @@ mod media_engine {
                 wav_url("ws://localhost:8787/api/listen/ws?channel=2"),
                 Some("http://localhost:8787/api/listen/channel.wav?channel=2".to_string())
             );
+            // The session ID rides along so the server can replace
+            // this client's stale bridge on reconnect/reload.
+            assert_eq!(
+                wav_url("wss://example.com/api/listen/ws?channel=1&sid=abc12345"),
+                Some(
+                    "https://example.com/api/listen/channel.wav?channel=1&sid=abc12345".to_string()
+                )
+            );
             assert_eq!(wav_url("https://example.com/other"), None);
         }
     }
@@ -495,8 +538,8 @@ mod supervisor {
     use day_part_http::{Client, HttpError, Message, Request, WsSender};
 
     use super::{
-        BACKOFF, EngineStatus, HANDSHAKE_TIMEOUT, LinkKind, Mutex, SILENCE_TIMEOUT_MS,
-        SUPERVISOR_TICK, Shared, StatusSink, WAITING_RETRY, lock, push_audio,
+        BACKOFF, EngineStatus, HANDSHAKE_TIMEOUT, LinkKind, Mutex, PING_INTERVAL, SUPERVISOR_TICK,
+        Shared, StatusSink, WAITING_RETRY, lock, push_audio, silence_expired,
     };
 
     /// Events are tagged with the attempt's generation; a late event
@@ -609,6 +652,10 @@ mod supervisor {
                 }
                 match result {
                     Ok(socket) => {
+                        // Grace period first, then flag the socket open:
+                        // the watchdog must never see an open socket
+                        // whose last-audio stamp predates this attempt.
+                        shared.note_link_opened();
                         opened.store(true, Ordering::SeqCst);
                         *lock(&sender) = Some(socket.sender());
                         post(EngineStatus::Buffering);
@@ -630,7 +677,7 @@ mod supervisor {
                 }
             });
         }
-        let outcome = watch(shared, events_rx, generation, &opened, started);
+        let outcome = watch(shared, sender, events_rx, generation, &opened, started);
         let had_opened = opened.load(Ordering::SeqCst);
         // Invalidate this attempt's callbacks before the next one, and
         // close whatever is left of the socket.
@@ -647,11 +694,13 @@ mod supervisor {
     /// handshake that never opens, an open socket gone silent).
     fn watch(
         shared: &Arc<Shared>,
+        sender: &Arc<Mutex<Option<WsSender>>>,
         events_rx: &Receiver<LinkEvent>,
         generation: u64,
         opened: &AtomicBool,
         started: Instant,
     ) -> LinkKind {
+        let mut last_ping = started;
         loop {
             if shared.stop.load(Ordering::SeqCst) {
                 return LinkKind::Dropped;
@@ -664,6 +713,7 @@ mod supervisor {
                     if kind != LinkKind::Opened {
                         return kind;
                     }
+                    last_ping = Instant::now();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 // The senders live in this thread's own callbacks; a
@@ -672,11 +722,16 @@ mod supervisor {
                 Err(RecvTimeoutError::Disconnected) => return LinkKind::Dropped,
             }
             if opened.load(Ordering::SeqCst) {
-                let quiet_for = shared
-                    .now_ms()
-                    .saturating_sub(shared.last_audio_ms.load(Ordering::SeqCst));
-                if quiet_for > SILENCE_TIMEOUT_MS {
+                if silence_expired(shared.now_ms(), shared.last_audio_ms.load(Ordering::SeqCst)) {
                     return LinkKind::Dropped;
+                }
+                // Liveness ping: lets the server prune this socket
+                // if it later dies half-open (see PING_INTERVAL).
+                if last_ping.elapsed() >= PING_INTERVAL {
+                    last_ping = Instant::now();
+                    if let Some(sender) = lock(sender).clone() {
+                        sender.send_async(Message::Text("ping".to_string()), |_| {});
+                    }
                 }
             } else if started.elapsed() > HANDSHAKE_TIMEOUT {
                 return LinkKind::Dropped;
@@ -709,7 +764,8 @@ mod supervisor {
                 // {"t":"end"} ends the stream. {"t":"move"} cannot
                 // occur while /api/stream/extend is disabled; if it
                 // ever arrives it still ends this room's stream, so
-                // it takes the same clean-end path.
+                // it takes the same clean-end path. "pong" answers
+                // our liveness ping and is ignored.
                 if text.contains("\"end\"") || text.contains("\"move\"") {
                     shared.ended.store(true, Ordering::SeqCst);
                     let _ = events.send((generation, LinkKind::Ended));
@@ -1124,5 +1180,42 @@ impl Shared {
     /// per-buffer gain refresh.
     fn volume_percent(&self) -> u16 {
         u16::try_from(self.volume.load(Ordering::SeqCst)).unwrap_or(100)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SILENCE_TIMEOUT_MS, Shared, silence_expired};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_mute_shorter_than_the_watchdog_keeps_the_connection() {
+        // Frames arrive once a second; a host muted for half a minute
+        // must not trip the watchdog.
+        assert!(!silence_expired(30_000, 0));
+        assert!(!silence_expired(SILENCE_TIMEOUT_MS, 0));
+        assert!(silence_expired(SILENCE_TIMEOUT_MS + 1, 0));
+    }
+
+    #[test]
+    fn reopening_restarts_the_silence_grace_period() {
+        // Regression: after a silence drop, last_audio_ms still held
+        // the previous connection's last frame, so every reconnect
+        // was torn down before its first frame could arrive and
+        // playback never recovered without pressing play again.
+        let mut shared = Shared::new("wss://example.com/api/listen/ws".into(), 100);
+        if let Some(born) = Instant::now().checked_sub(Duration::from_secs(3600)) {
+            shared.born = born;
+        }
+        assert!(silence_expired(
+            shared.now_ms(),
+            shared.last_audio_ms.load(Ordering::SeqCst)
+        ));
+        shared.note_link_opened();
+        assert!(!silence_expired(
+            shared.now_ms(),
+            shared.last_audio_ms.load(Ordering::SeqCst)
+        ));
     }
 }

@@ -29,7 +29,19 @@ day::routes! {
 
 pub fn root() -> impl Piece {
     let prefs = Preferences::new()
-        .about(About::from_manifest().website("https://nanhana.nanhana.workers.dev"))
+        .about(
+            About::from_manifest()
+                .icon(res::images::icon)
+                .tagline(res::str::about_tagline())
+                .website("https://nanhana.nanhana.workers.dev")
+                .source("https://github.com/Nanhana-WebSocket-Player/Nanhana-WebSocket-Player")
+                .privacy("https://nanhana.nanhana.workers.dev/privacy")
+                .link(
+                    res::str::about_contact(),
+                    "https://github.com/Nanhana-WebSocket-Player/Nanhana-WebSocket-Player/issues",
+                )
+                .licenses(res::str::about_license()),
+        )
         .group(general_group(res::locales::ALL))
         .provider(&day_piece_appfair::APP_FAIR)
         .install();
@@ -45,11 +57,14 @@ pub fn root() -> impl Piece {
                     .icon(res::vectors::tab_welcome)
                     .page(pages::channels),
                 item(Section::Player, res::str::nav_player())
-                    .icon(res::vectors::tab_settings)
+                    .icon(res::vectors::tab_player)
                     .page(pages::player),
+                // Settings must stay reachable on desktop too: this app
+                // installs no app menu, so the platform-menu entry that
+                // `nav_item` relies on does not exist there.
                 prefs
-                    .nav_item(Section::Settings)
-                    .map(|i| i.icon(res::vectors::tab_settings)),
+                    .nav_item_everywhere(Section::Settings)
+                    .icon(res::vectors::tab_settings),
             ))
             .id(day::id!(nav))
     })

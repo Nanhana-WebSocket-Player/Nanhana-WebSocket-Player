@@ -21,15 +21,65 @@ pub(crate) fn normalize_base(input: &str) -> String {
     }
 }
 
-/// The WebSocket listen URL for a channel on a server.
+/// This process's random listen-session ID (`sid`).
+///
+/// Sent with every listen connection (WebSocket and the WAV bridge
+/// derived from it) so the server can close this client's previous
+/// connection when it reconnects, instead of counting — and feeding
+/// audio to — both the stale and the fresh socket. It is random per
+/// process launch and carries no name or device identity; two app
+/// windows still count as two listeners, as they should.
+pub(crate) fn session_id() -> &'static str {
+    static SID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SID.get_or_init(|| {
+        // Mix the wall clock and pid (where the platform has them)
+        // with two RandomState hashes, then stretch with splitmix64.
+        // No `rand` dependency for one opaque token.
+        #[cfg(not(target_arch = "wasm32"))]
+        let seed = {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (nanos as u64) ^ ((nanos >> 64) as u64) ^ (u64::from(std::process::id()) << 32)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let seed = 0x6e61_6e68_616e_6121_u64;
+        let mut x = seed ^ hash_of(0x1150) ^ hash_of(0x1151).rotate_left(32);
+        let mut out = String::with_capacity(32);
+        for _ in 0..2 {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            out.push_str(&format!("{z:016x}"));
+        }
+        out
+    })
+}
+
+/// One RandomState hash of a small value: the standard library seeds
+/// RandomState from OS randomness where available.
+fn hash_of(value: u64) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(value);
+    hasher.finish()
+}
+
+/// The WebSocket listen URL for a channel on a server, carrying this
+/// process's session ID so reconnects replace the stale connection
+/// server-side instead of doubling the listener count.
 pub(crate) fn listen_url(base_url: &str, channel: &str) -> String {
     let ws_base = base_url
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
     format!(
-        "{}/api/listen/ws?channel={}",
+        "{}/api/listen/ws?channel={}&sid={}",
         ws_base.trim_end_matches('/'),
-        channel
+        channel,
+        session_id()
     )
 }
 
@@ -115,9 +165,19 @@ mod tests {
     #[test]
     fn urls_are_normalized() {
         assert_eq!(normalize_base("example.com/"), "https://example.com");
-        assert_eq!(
-            listen_url("https://example.com", "2"),
-            "wss://example.com/api/listen/ws?channel=2"
+        let url = listen_url("https://example.com", "2");
+        assert!(
+            url.starts_with("wss://example.com/api/listen/ws?channel=2&sid="),
+            "unexpected listen URL: {url}"
         );
+    }
+
+    #[test]
+    fn session_id_is_stable_and_opaque() {
+        // Same process, same ID: reconnects must present the same sid
+        // so the server can replace the stale connection.
+        assert_eq!(session_id(), session_id());
+        assert_eq!(session_id().len(), 32);
+        assert!(session_id().chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

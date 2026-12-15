@@ -5,6 +5,9 @@ schema = 1
 [app]
 id = "org.appfair.app.NanhanaWebSocketPlayer"
 title = "Nanhana! WebSocket Player"
+# No tint, like Day Showcase: the platform accent (blue on iOS) carries
+# buttons, selection, and links, and surfaces stay the system grouped
+# colours. The site palette is deliberately not used in the app.
 build = 1
 # Narrowed 2026-12-13: harmony-arkui (cpal has no Harmony host) and the extra
 # macOS/Linux toolkit variants are dropped until the core targets are green.
