@@ -2,9 +2,15 @@
 //! Stage-2 engine: the self-built playback path next to the
 //! `day-piece-media` player, hardened for long listening sessions. The
 //! engine connects straight to the production stream over WebSocket
-//! (through `day-part-http`), receives the marker-framed raw PCM
-//! described in `protocol-spec-v0.md`, and plays it through `cpal` with
-//! its own jitter buffer — the native counterpart of the web listener.
+//! (through `day-part-http`), receives the marker-framed audio
+//! described in `protocol-spec-v1.md` — raw PCM (marker 1) or Opus
+//! bundles (marker 3, decoded in-process with libopus) — and plays it
+//! through `cpal` with its own jitter buffer: the native counterpart
+//! of the web listener. On mobile the same receive/decode path feeds
+//! a loopback WAV stream that the platform player (AVPlayer /
+//! MediaPlayer, via `day-piece-media`) plays, so background audio
+//! and lock-screen controls keep working even though the platform
+//! players cannot take an Opus stream directly.
 //!
 //! Phase 2 adds the session behaviour:
 //!
@@ -37,7 +43,6 @@ use std::time::{Duration, Instant};
 use day_part_http::WsSender;
 
 /// Retry delays after an abnormal drop; the last one repeats.
-#[cfg_attr(feature = "media", allow(dead_code))]
 const BACKOFF: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -45,10 +50,8 @@ const BACKOFF: [Duration; 4] = [
     Duration::from_secs(10),
 ];
 /// Delay between retries while waiting for a stream to go live.
-#[cfg_attr(feature = "media", allow(dead_code))]
 const WAITING_RETRY: Duration = Duration::from_secs(10);
 /// A handshake that has not opened by now counts as a drop.
-#[cfg_attr(feature = "media", allow(dead_code))]
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// An open socket with no audio frame for this long counts as dropped.
 /// Silence alone is *not* a drop: a host who mutes (or briefly
@@ -59,18 +62,15 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// genuinely wedged socket, and leaves a full minute of legitimate
 /// mute before it fires. (It used to be 6 s, which dropped the
 /// connection on any mute longer than that.)
-#[cfg_attr(feature = "media", allow(dead_code))]
 const SILENCE_TIMEOUT_MS: u64 = 60_000;
 
 /// Whether the silence watchdog fires: no audio frame for longer than
 /// [`SILENCE_TIMEOUT_MS`], measured from `last_audio_ms` (which is
 /// reset when a connection opens — see `Shared::note_link_opened`).
-#[cfg_attr(feature = "media", allow(dead_code))]
 fn silence_expired(now_ms: u64, last_audio_ms: u64) -> bool {
     now_ms.saturating_sub(last_audio_ms) > SILENCE_TIMEOUT_MS
 }
 /// How often the connection supervisor wakes to check its flags.
-#[cfg_attr(feature = "media", allow(dead_code))]
 const SUPERVISOR_TICK: Duration = Duration::from_millis(100);
 /// Liveness ping cadence on the listen socket. The server records
 /// the last ping per connection and prunes pinging clients that go
@@ -78,7 +78,6 @@ const SUPERVISOR_TICK: Duration = Duration::from_millis(100);
 /// drop), so a reconnect replaces the stale connection instead of
 /// doubling the listener count and the audio traffic. The server
 /// answers `pong`, which the receive path ignores.
-#[cfg_attr(feature = "media", allow(dead_code))]
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 
 /// Lock, riding out poisoning: every state behind these mutexes is plain
@@ -89,7 +88,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the engine reports to the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "audio", feature = "media")), allow(dead_code))]
 pub enum EngineStatus {
     Idle,
     Connecting,
@@ -118,12 +117,17 @@ pub type StatsSink = Arc<dyn Fn(EngineStats) + Send + Sync>;
 
 /// State shared between the supervisor, the receive callback, the
 /// audio thread, and the handle the UI holds.
-#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "audio", feature = "media")), allow(dead_code))]
 struct Shared {
     /// The listen WebSocket URL for this session.
     url: String,
     /// Decoded samples waiting to be played (PCM16LE mono at 48 kHz).
     queue: Mutex<std::collections::VecDeque<i16>>,
+    /// The Opus decoder for marker-3 bundles, created on first use
+    /// and reset whenever a connection (re)opens, so a new host's
+    /// stream never inherits the previous host's decoder state.
+    #[cfg(feature = "opus")]
+    decoder: Mutex<Option<opus::Decoder>>,
     /// The output side is currently draining the queue (vs. emitting
     /// silence while it rebuffers).
     audible: AtomicBool,
@@ -151,12 +155,14 @@ struct Shared {
     last_audio_ms: AtomicU64,
 }
 
-#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "audio", feature = "media")), allow(dead_code))]
 impl Shared {
     fn new(url: String, volume_percent: u32) -> Self {
         Self {
             url,
             queue: Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(feature = "opus")]
+            decoder: Mutex::new(None),
             audible: AtomicBool::new(false),
             cut: AtomicBool::new(false),
             ended: AtomicBool::new(false),
@@ -191,6 +197,10 @@ impl Shared {
     /// brought the sound back.
     fn note_link_opened(&self) {
         self.last_audio_ms.store(self.now_ms(), Ordering::SeqCst);
+        #[cfg(feature = "opus")]
+        {
+            *lock(&self.decoder) = None;
+        }
     }
 
     fn stats(&self) -> EngineStats {
@@ -237,16 +247,16 @@ impl Engine {
         });
         post(EngineStatus::Connecting);
 
-        // Mobile plays through the platform media player (the WAV
-        // bridge URL); desktop runs the cpal WebSocket engine. The
-        // supervisor only exists for the WebSocket path.
+        // Every real backend receives over the same WebSocket
+        // supervisor (PCM and Opus alike). Only the output side
+        // differs: desktop drains the queue through cpal, mobile
+        // drains it into a loopback WAV stream for the platform
+        // player, and stub builds report that audio is unavailable.
         #[cfg(feature = "media")]
-        media_engine::start(shared.clone(), post, post_stats);
+        media_engine::start(shared.clone(), post.clone(), post_stats);
         #[cfg(not(feature = "media"))]
-        {
-            audio::spawn(shared.clone(), post.clone(), post_stats);
-            supervisor::spawn(shared.clone(), post, sender.clone());
-        }
+        audio::spawn(shared.clone(), post.clone(), post_stats);
+        supervisor::spawn(shared.clone(), post, sender.clone());
 
         Engine { shared, sender }
     }
@@ -286,7 +296,6 @@ impl Drop for Engine {
 /// `Opened` is informational (it resets the backoff); the rest are
 /// terminal for the attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "media", allow(dead_code))]
 enum LinkKind {
     Opened,
     /// Clean end: `{"t":"end"}` or a close reason of `"ended"`/`"moved"`.
@@ -297,13 +306,27 @@ enum LinkKind {
     Dropped,
 }
 
-/// Mobile playback through `day-piece-media` (AVPlayer on iOS,
-/// MediaPlayer on Android), fed the protocol's WAV bridge URL derived
-/// from the WebSocket listen URL. cpal cannot link on either mobile
-/// target in Day's pipeline (Android: `libaaudio` is absent from the
-/// API 24 sysroot; iOS: xcodebuild ignores Rust framework links), and
-/// the platform players bring background audio and lock-screen
-/// controls with them.
+/// Mobile playback: the shared WebSocket supervisor receives and
+/// decodes (PCM and Opus alike) into the jitter queue, and this
+/// module drains the queue into a loopback WAV stream that the
+/// platform player (`day-piece-media`: AVPlayer on iOS, MediaPlayer
+/// on Android) plays. The platform players cannot take an Opus
+/// stream directly, and cpal cannot link on either mobile target in
+/// Day's pipeline (Android: `libaaudio` is absent from the API 24
+/// sysroot; iOS: xcodebuild ignores Rust framework links), so the
+/// decoded audio re-enters the platform player over 127.0.0.1. That
+/// keeps what the platform player brings — background audio (the
+/// app declares the iOS `audio` background mode and the player puts
+/// the audio session in the playback category) and lock-screen
+/// controls — while the wire format becomes Opus.
+///
+/// Whether AVPlayer/MediaPlayer accept an endless WAV stream from
+/// loopback, and keep it playing locked/backgrounded, is **not yet
+/// verified on a real device**; that check is the acceptance gate
+/// for this path. If the loopback listener cannot be bound at all,
+/// playback falls back to the protocol's WAV bridge URL, which only
+/// carries audio while the host streams PCM (during an Opus stream
+/// the bridge answers 409 and the engine waits, retrying).
 ///
 /// `AudioSession` is a UI-thread handle, so it lives in a thread-local
 /// on the UI thread. Stop requests can arrive from the sleep-timer
@@ -328,8 +351,9 @@ mod media_engine {
     }
 
     /// The WAV bridge URL for a WebSocket listen URL:
-    /// `wss://host/api/listen/ws?channel=1` becomes
-    /// `https://host/api/listen/channel.wav?channel=1`.
+    /// `wss://host/api/listen/ws?channel=1&sid=x&codec=both` becomes
+    /// `https://host/api/listen/channel.wav?channel=1&sid=x`. The
+    /// codec declaration belongs to the WebSocket and is dropped.
     fn wav_url(ws_url: &str) -> Option<String> {
         let http = ws_url
             .strip_prefix("wss://")
@@ -341,23 +365,37 @@ mod media_engine {
             })?;
         let (base, query) = http.split_once('?').unwrap_or((&http, ""));
         let base = base.strip_suffix("/api/listen/ws")?;
-        if query.is_empty() {
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|pair| !pair.is_empty() && !pair.starts_with("codec="))
+            .collect();
+        if kept.is_empty() {
             Some(format!("{base}/api/listen/channel.wav"))
         } else {
-            Some(format!("{base}/api/listen/channel.wav?{query}"))
+            Some(format!("{base}/api/listen/channel.wav?{}", kept.join("&")))
         }
     }
 
     pub(super) fn start(shared: Arc<Shared>, post: StatusSink, post_stats: StatsSink) {
-        let Some(url) = wav_url(&shared.url) else {
-            post(EngineStatus::Error(
-                "this server has no WAV bridge for mobile playback".to_string(),
-            ));
-            shared.stop.store(true, Ordering::SeqCst);
-            shared.finished.store(true, Ordering::SeqCst);
-            return;
-        };
         post_stats(super::EngineStats::default());
+
+        // The loopback stream the platform player will play. Only if
+        // binding it fails do we fall back to the WAV bridge (which
+        // carries nothing during an Opus stream; see module docs).
+        let url = match super::loopback::spawn(shared.clone(), post_stats) {
+            Ok(url) => url,
+            Err(_) => match wav_url(&shared.url) {
+                Some(url) => url,
+                None => {
+                    post(EngineStatus::Error(
+                        "this server has no WAV bridge for mobile playback".to_string(),
+                    ));
+                    shared.stop.store(true, Ordering::SeqCst);
+                    shared.finished.store(true, Ordering::SeqCst);
+                    return;
+                }
+            },
+        };
 
         // A fresh detached scope owns this session's reactions; the
         // previous session (if any) is stopped and disposed first.
@@ -379,8 +417,10 @@ mod media_engine {
         }
 
         // Map player state onto the engine status line. An error
-        // (including the bridge's 409 while nobody is live) parks the
-        // engine in Waiting and retries, like the desktop supervisor.
+        // (including the bridge's 409 while nobody is live, on the
+        // fallback path) parks the engine in Waiting and retries,
+        // like the desktop supervisor. A clean end of the loopback
+        // stream means the broadcast ended and the queue drained.
         let snapshot = session.snapshot();
         let gate = shared.clone();
         let post_state = post.clone();
@@ -402,6 +442,11 @@ mod media_engine {
                             post_state(EngineStatus::Ended);
                         }
                         PlaybackState::Error(_) => {
+                            if gate.ended.load(Ordering::SeqCst) {
+                                gate.finished.store(true, Ordering::SeqCst);
+                                post_state(EngineStatus::Ended);
+                                return;
+                            }
                             gate.reconnects.fetch_add(1, Ordering::SeqCst);
                             post_state(EngineStatus::Waiting);
                             let retry_setter = retry_setter;
@@ -417,7 +462,9 @@ mod media_engine {
             );
         });
 
-        // Retry tick: reload the bridge URL unless stopped meanwhile.
+        // Retry tick: reload the stream URL unless stopped meanwhile.
+        // The loopback server accepts sequential clients, so a reload
+        // simply reconnects to the same queue.
         let retry_session = session.clone();
         let gate = shared.clone();
         let post_retry = post.clone();
@@ -463,6 +510,7 @@ mod media_engine {
 
     /// Stop playback. Safe from any thread: the UI thread stops the
     /// session directly; other threads flip the bound stop signal.
+    /// The loopback thread winds down on its own via `shared.stop`.
     pub(super) fn stop(shared: &Arc<Shared>) {
         let _ = shared;
         let on_ui_thread = SESSION.with(|slot| slot.borrow().is_some());
@@ -513,9 +561,10 @@ mod media_engine {
                 Some("http://localhost:8787/api/listen/channel.wav?channel=2".to_string())
             );
             // The session ID rides along so the server can replace
-            // this client's stale bridge on reconnect/reload.
+            // this client's stale bridge on reconnect/reload, while
+            // the WebSocket-only codec declaration is dropped.
             assert_eq!(
-                wav_url("wss://example.com/api/listen/ws?channel=1&sid=abc12345"),
+                wav_url("wss://example.com/api/listen/ws?channel=1&sid=abc12345&codec=both"),
                 Some(
                     "https://example.com/api/listen/channel.wav?channel=1&sid=abc12345".to_string()
                 )
@@ -525,10 +574,171 @@ mod media_engine {
     }
 }
 
+/// The loopback WAV server behind mobile playback: one thread
+/// serving the decoded jitter queue as an endless WAV stream on
+/// 127.0.0.1 for the platform player. Compiled in tests as well so
+/// the serving logic is exercised without a phone.
+#[cfg(any(feature = "media", test))]
+mod loopback {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use super::{Shared, StatsSink, lock};
+
+    /// Samples to gather before the first byte of audio is written
+    /// (1 s at 48 kHz): the platform player buffers on top of this,
+    /// so a smaller head start than the desktop path is fine.
+    const START_SAMPLES: usize = 48_000;
+    /// Silence written per underrun tick to keep the player fed
+    /// (10 ms) instead of letting the stream stall or end.
+    const SILENCE_SAMPLES: usize = 480;
+
+    /// Bind the loopback listener and spawn its thread. Returns the
+    /// URL the platform player should load; the random path token
+    /// keeps other local processes from guessing the stream.
+    pub(super) fn spawn(shared: Arc<Shared>, post_stats: StatsSink) -> std::io::Result<String> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let token = token();
+        let path = format!("/{token}/stream.wav");
+        let url = format!("http://127.0.0.1:{port}{path}");
+        std::thread::spawn(move || run(listener, path, shared, post_stats));
+        Ok(url)
+    }
+
+    fn token() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{:016x}", (nanos as u64) ^ ((nanos >> 64) as u64))
+    }
+
+    fn run(listener: TcpListener, path: String, shared: Arc<Shared>, post_stats: StatsSink) {
+        let mut last_stats = Instant::now();
+        while !shared.stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => serve(stream, &path, &shared),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if last_stats.elapsed() >= Duration::from_millis(250) {
+                        last_stats = Instant::now();
+                        post_stats(shared.stats());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+            // One clean end per engine: once the broadcast ended and
+            // the queue drained into the player, nothing more comes.
+            if shared.ended.load(Ordering::SeqCst) && shared.queued() == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Serve one player connection: read the request head, check the
+    /// token path, then stream WAV until the player goes away, the
+    /// engine stops, or the broadcast ends and the queue drains.
+    fn serve(mut stream: TcpStream, path: &str, shared: &Arc<Shared>) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut head = Vec::with_capacity(1024);
+        let mut byte = [0u8; 1];
+        while head.len() < 8192 && !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => head.push(byte[0]),
+            }
+        }
+        let head = String::from_utf8_lossy(&head);
+        let requested = head.split_whitespace().nth(1).unwrap_or("");
+        if requested != path {
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
+        let mut out = Vec::with_capacity(8192);
+        out.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        );
+        out.extend_from_slice(&wav_header());
+        if stream.write_all(&out).is_err() {
+            return;
+        }
+        shared.audible.store(true, Ordering::SeqCst);
+        let mut started = false;
+        loop {
+            if shared.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            // A live-resync cut trims the queue; the player simply
+            // hears the jump, like the web listener does.
+            shared.cut.store(false, Ordering::SeqCst);
+            let ended = shared.ended.load(Ordering::SeqCst);
+            let queued = shared.queued();
+            if !started && queued < START_SAMPLES && !ended {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            started = true;
+            if queued == 0 {
+                if ended {
+                    return;
+                }
+                // Underrun (or the host muted): keep the player fed
+                // with silence at realtime pace so it neither stalls
+                // nor ends the stream.
+                shared.underruns.fetch_add(1, Ordering::SeqCst);
+                let silence = vec![0u8; SILENCE_SAMPLES * 2];
+                if stream.write_all(&silence).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            let samples: Vec<i16> = {
+                let mut queue = lock(&shared.queue);
+                let take = queue.len().min(4800);
+                queue.drain(..take).collect()
+            };
+            let mut bytes = Vec::with_capacity(samples.len() * 2);
+            for sample in samples {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            if stream.write_all(&bytes).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// A 44-byte WAV header for an endless 48 kHz mono s16le stream
+    /// (sizes `0xFFFFFFFF`, as the protocol's WAV bridge sends).
+    fn wav_header() -> [u8; 44] {
+        let mut h = [0u8; 44];
+        h[0..4].copy_from_slice(b"RIFF");
+        h[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        h[8..12].copy_from_slice(b"WAVE");
+        h[12..16].copy_from_slice(b"fmt ");
+        h[16..20].copy_from_slice(&16u32.to_le_bytes());
+        h[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+        h[22..24].copy_from_slice(&1u16.to_le_bytes()); // mono
+        h[24..28].copy_from_slice(&48_000u32.to_le_bytes());
+        h[28..32].copy_from_slice(&96_000u32.to_le_bytes()); // byte rate
+        h[32..34].copy_from_slice(&2u16.to_le_bytes()); // block align
+        h[34..36].copy_from_slice(&16u16.to_le_bytes()); // bits
+        h[36..40].copy_from_slice(b"data");
+        h[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        h
+    }
+}
+
 /// The connection supervisor: one thread that connects, watches the
 /// link, and reconnects according to the phase-2 rules until the
 /// stream ends cleanly or the user stops the engine.
-#[cfg_attr(feature = "media", allow(dead_code))]
 mod supervisor {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -761,6 +971,9 @@ mod supervisor {
                 true
             }
             Some(Ok(Message::Text(text))) => {
+                // {"t":"codec",...} reports a format mismatch; this
+                // client declares codec=both, so it should never
+                // arrive, and is ignored if it does. "pong" likewise.
                 // {"t":"end"} ends the stream. {"t":"move"} cannot
                 // occur while /api/stream/extend is disabled; if it
                 // ever arrives it still ends this room's stream, so
@@ -802,28 +1015,112 @@ mod supervisor {
     }
 }
 
-/// Decode one marker-framed message into the queue (protocol spec §4.1).
+/// Decode one marker-framed message into the queue (protocol spec
+/// §4.1 and the Opus extension): marker 1 is raw PCM16LE, marker 3 is
+/// an Opus bundle. Reserved (2) and unknown markers are ignored —
+/// unlike the early web client, an unknown marker is never guessed
+/// to be PCM, so a future format cannot turn into noise here.
 fn push_audio(shared: &Arc<Shared>, frame: &[u8]) {
-    // Frames shorter than the marker plus one sample are dropped, and
-    // marker 0x02 is reserved and ignored; every other marker falls
-    // through to the audio chain, exactly as the reference client does.
-    if frame.len() < 2 || frame[0] == 0x02 {
+    if frame.len() < 2 {
         return;
     }
-    let payload = &frame[1..];
-    let mut queue = lock(&shared.queue);
-    queue.reserve(payload.len() / 2);
-    for pair in payload.as_chunks::<2>().0 {
-        queue.push_back(i16::from_le_bytes(*pair));
+    match frame[0] {
+        0x01 => {
+            let payload = &frame[1..];
+            let samples: Vec<i16> = payload
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
+                .collect();
+            enqueue(shared, &samples);
+        }
+        0x03 => push_opus_bundle(shared, &frame[1..]),
+        _ => {}
     }
-    // Too far ahead of live: drop the oldest audio, keep the newest
-    // 2 s, and tell the player to resync (protocol spec §6.3).
+}
+
+/// Append decoded samples to the jitter queue, trimming back to live
+/// when too far ahead (protocol spec §6.3: past 4 s queued, keep the
+/// newest 2 s and tell the player to resync).
+fn enqueue(shared: &Arc<Shared>, samples: &[i16]) {
+    if samples.is_empty() {
+        return;
+    }
+    let mut queue = lock(&shared.queue);
+    queue.reserve(samples.len());
+    queue.extend(samples.iter().copied());
     if queue.len() > audio::MAX_QUEUED_SAMPLES {
         let excess = queue.len() - audio::START_SAMPLES;
         queue.drain(..excess);
         shared.cut.store(true, Ordering::SeqCst);
     }
 }
+
+/// Split an Opus bundle into its packets: each packet is prefixed
+/// with its length as u16 little-endian. The reference server sends
+/// five 20 ms packets per 100 ms bundle and validates the same
+/// bounds (1–10 packets, 1–1500 bytes each, lengths summing exactly
+/// to the bundle); anything else is rejected whole.
+#[cfg(any(feature = "opus", test))]
+fn split_opus_bundle(bundle: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut packets = Vec::new();
+    let mut rest = bundle;
+    while !rest.is_empty() {
+        if rest.len() < 2 {
+            return None;
+        }
+        let len = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+        if len == 0 || len > 1500 || rest.len() - 2 < len {
+            return None;
+        }
+        packets.push(&rest[2..2 + len]);
+        if packets.len() > 10 {
+            return None;
+        }
+        rest = &rest[2 + len..];
+    }
+    if packets.is_empty() {
+        None
+    } else {
+        Some(packets)
+    }
+}
+
+/// Decode one Opus bundle (marker 3) into the queue. A packet that
+/// fails to decode is skipped (the next 20 ms packet resynchronises
+/// the decoder); a decoder that cannot be created drops the bundle.
+#[cfg(feature = "opus")]
+fn push_opus_bundle(shared: &Arc<Shared>, bundle: &[u8]) {
+    let Some(packets) = split_opus_bundle(bundle) else {
+        return;
+    };
+    let mut decoded: Vec<i16> = Vec::with_capacity(packets.len() * 960);
+    {
+        let mut slot = lock(&shared.decoder);
+        if slot.is_none() {
+            match opus::Decoder::new(48_000, opus::Channels::Mono) {
+                Ok(decoder) => *slot = Some(decoder),
+                Err(_) => return,
+            }
+        }
+        let Some(decoder) = slot.as_mut() else {
+            return;
+        };
+        // 120 ms at 48 kHz is the largest frame Opus can carry.
+        let mut out = vec![0i16; 5760];
+        for packet in packets {
+            if let Ok(count) = decoder.decode(packet, &mut out, false) {
+                decoded.extend_from_slice(&out[..count]);
+            }
+        }
+    }
+    enqueue(shared, &decoded);
+}
+
+/// Stub builds without the Opus decoder drop compressed bundles.
+#[cfg(not(feature = "opus"))]
+fn push_opus_bundle(_shared: &Arc<Shared>, _bundle: &[u8]) {}
 
 /// Soft clamp for the output path: identity inside the nominal range,
 /// bending smoothly toward ±2 beyond it, so a hot gained sample never
@@ -1154,7 +1451,6 @@ mod audio {
 /// feature bare cargo and CI preflight use): no `cpal`, so no ALSA
 /// headers needed to compile. Playback reports an error instead.
 #[cfg(not(feature = "audio"))]
-#[cfg_attr(feature = "media", allow(dead_code))]
 mod audio {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -1185,7 +1481,8 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use super::{SILENCE_TIMEOUT_MS, Shared, silence_expired};
+    use super::{SILENCE_TIMEOUT_MS, Shared, lock, push_audio, silence_expired, split_opus_bundle};
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -1217,5 +1514,130 @@ mod tests {
             shared.now_ms(),
             shared.last_audio_ms.load(Ordering::SeqCst)
         ));
+    }
+    /// Build one marker-3 frame the way the reference server relays
+    /// it: five 20 ms Opus packets (48 kbps mono), each prefixed
+    /// with its u16-LE length, behind the marker byte. The packets
+    /// are real libopus output, encoded here with the same crate
+    /// the decoder uses.
+    #[cfg(feature = "opus")]
+    fn opus_bundle_frame() -> (Vec<u8>, Vec<i16>) {
+        let mut encoder =
+            opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Audio)
+                .expect("encoder");
+        encoder
+            .set_bitrate(opus::Bitrate::Bits(48_000))
+            .expect("bitrate");
+        let mut frame = vec![0x03u8];
+        let mut source = Vec::new();
+        for packet_index in 0..5 {
+            let pcm: Vec<i16> = (0..960)
+                .map(|i| {
+                    let t = (packet_index * 960 + i) as f32 / 48_000.0;
+                    ((t * 440.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16
+                })
+                .collect();
+            source.extend_from_slice(&pcm);
+            let mut packet = vec![0u8; 1500];
+            let len = encoder.encode(&pcm, &mut packet).expect("encode");
+            packet.truncate(len);
+            frame.extend_from_slice(&(len as u16).to_le_bytes());
+            frame.extend_from_slice(&packet);
+        }
+        (frame, source)
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn opus_bundle_decodes_into_the_queue() {
+        let shared = Arc::new(Shared::new("wss://example.com/api/listen/ws".into(), 100));
+        let (frame, source) = opus_bundle_frame();
+        push_audio(&shared, &frame);
+        let queue = lock(&shared.queue);
+        // Five 20 ms packets decode to 4800 samples (100 ms).
+        assert_eq!(queue.len(), 4800);
+        // The decoded tone tracks the source (allowing the codec's
+        // algorithmic delay of a few hundred samples).
+        let decoded: Vec<i16> = queue.iter().copied().collect();
+        let mut best = 0.0f64;
+        for lag in 0..960 {
+            let mut dot = 0.0f64;
+            let mut energy = 0.0f64;
+            for i in lag..4800 {
+                dot += f64::from(decoded[i]) * f64::from(source[i - lag]);
+                energy += f64::from(source[i - lag]).powi(2);
+            }
+            best = best.max(dot / energy.max(1.0));
+        }
+        assert!(best > 0.85, "decoded audio should match source, got {best}");
+    }
+
+    #[test]
+    fn bundle_splitting_rejects_malformed_bundles() {
+        assert!(split_opus_bundle(&[]).is_none());
+        assert!(split_opus_bundle(&[5, 0, 1, 2]).is_none()); // truncated
+        assert!(split_opus_bundle(&[0, 0]).is_none()); // zero length
+        assert!(split_opus_bundle(&[1, 0, 9, 7]).is_none()); // trailing junk
+        let ok = split_opus_bundle(&[2, 0, 9, 9, 1, 0, 7]).expect("valid bundle");
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0], &[9, 9]);
+        assert_eq!(ok[1], &[7]);
+    }
+
+    #[test]
+    fn pcm_marker_still_queues_and_unknown_markers_do_not() {
+        let shared = Arc::new(Shared::new("wss://example.com/api/listen/ws".into(), 100));
+        let mut pcm = vec![0x01u8];
+        for sample in [100i16, -200, 300] {
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+        push_audio(&shared, &pcm);
+        assert_eq!(lock(&shared.queue).len(), 3);
+        // Reserved and unknown markers never reach the queue.
+        push_audio(&shared, &[0x02, 1, 0, 2, 0]);
+        push_audio(&shared, &[0x7f, 1, 0, 2, 0]);
+        assert_eq!(lock(&shared.queue).len(), 3);
+    }
+
+    #[test]
+    fn loopback_serves_the_queue_as_wav() {
+        use std::io::{Read, Write};
+        let shared = Arc::new(Shared::new("wss://example.com/api/listen/ws".into(), 100));
+        // One second of a known pattern, then a clean end.
+        {
+            let mut queue = lock(&shared.queue);
+            for i in 0..48_000i32 {
+                queue.push_back((i % 1000) as i16);
+            }
+        }
+        shared.ended.store(true, Ordering::SeqCst);
+        let url = super::loopback::spawn(shared.clone(), Arc::new(|_| {})).expect("bind");
+        let authority = url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split('/').next())
+            .expect("authority")
+            .to_string();
+        let path = format!("/{}", url.splitn(4, '/').nth(3).expect("path"));
+        let mut stream = std::net::TcpStream::connect(&authority).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: {authority}\r\n\r\n").expect("request");
+        let mut body = Vec::new();
+        stream.read_to_end(&mut body).expect("read stream");
+        let split = body
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("header end")
+            + 4;
+        assert!(String::from_utf8_lossy(&body[..split]).contains("200 OK"));
+        let wav = &body[split..];
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[36..40], b"data");
+        // Exactly the queued second of s16le samples follows.
+        assert_eq!(wav.len(), 44 + 48_000 * 2);
+        assert_eq!(i16::from_le_bytes([wav[44], wav[45]]), 0);
+        assert_eq!(i16::from_le_bytes([wav[46], wav[47]]), 1);
+        shared.stop.store(true, Ordering::SeqCst);
     }
 }

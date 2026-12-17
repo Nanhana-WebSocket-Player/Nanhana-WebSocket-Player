@@ -16,14 +16,17 @@ material = ["day/material", "media", "day-piece-media/material"]
 winui = ["day/winui", "audio"]
 arkui = ["day/arkui"]
 dom = ["day/dom"]
-mock = ["day/mock"]
+mock = ["day/mock", "opus"]
 # Real audio output (cpal) on the desktop backends. Mobile (uikit/material) uses
 # day-piece-media's native player instead: cpal's Android backend links libaaudio,
 # which the API 24 sysroot Day links against does not have, and its iOS frameworks
 # are not linked by xcodebuild. Web (dom) and Harmony (arkui) use the stub engine
 # for now. Mock enables neither.
-audio = ["dep:cpal"]
-media = ["dep:day-piece-media"]
+audio = ["dep:cpal", "opus"]
+media = ["dep:day-piece-media", "opus"]
+# Opus bundle decoding (marker 3). Enabled by every real backend and
+# by mock (so tests decode real bundles); web/Harmony stubs skip it.
+opus = ["dep:opus"]
 
 # Cargo defaults to rlib; the mobile pipeline requests staticlib/cdylib via `cargo rustc`.
 [lib]
@@ -46,6 +49,12 @@ cpal = { version = "0.17", optional = true }
 # Native media player for iOS/Android (AVPlayer / MediaPlayer), fed the
 # protocol's WAV bridge URL. Optional so desktop/mock builds skip it.
 day-piece-media = { version = "0.*", optional = true }
+# Opus decoding for the listen protocol's compressed frames (marker 3).
+# The `opus` crate is MIT/Apache-2.0; it builds the bundled libopus
+# (BSD-3-Clause) through opusic-sys, which needs cmake and a C compiler
+# at build time (Android builds also need ANDROID_NDK_HOME). Optional so
+# the web (dom) and Harmony (arkui) stub builds never try to build it.
+opus = { version = "0.4", optional = true }
 
 [build-dependencies]
 day-build = { version = "0.*" }

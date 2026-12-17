@@ -70,13 +70,17 @@ fn hash_of(value: u64) -> u64 {
 
 /// The WebSocket listen URL for a channel on a server, carrying this
 /// process's session ID so reconnects replace the stale connection
-/// server-side instead of doubling the listener count.
+/// server-side instead of doubling the listener count, and declaring
+/// `codec=both`: this client decodes Opus bundles (marker 3) as well
+/// as raw PCM (marker 1), so the server may send either format.
+/// Without the declaration the server treats the client as PCM-only
+/// and sends no audio at all while an Opus stream is live.
 pub(crate) fn listen_url(base_url: &str, channel: &str) -> String {
     let ws_base = base_url
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
     format!(
-        "{}/api/listen/ws?channel={}&sid={}",
+        "{}/api/listen/ws?channel={}&sid={}&codec=both",
         ws_base.trim_end_matches('/'),
         channel,
         session_id()
@@ -167,7 +171,8 @@ mod tests {
         assert_eq!(normalize_base("example.com/"), "https://example.com");
         let url = listen_url("https://example.com", "2");
         assert!(
-            url.starts_with("wss://example.com/api/listen/ws?channel=2&sid="),
+            url.starts_with("wss://example.com/api/listen/ws?channel=2&sid=")
+                && url.ends_with("&codec=both"),
             "unexpected listen URL: {url}"
         );
     }

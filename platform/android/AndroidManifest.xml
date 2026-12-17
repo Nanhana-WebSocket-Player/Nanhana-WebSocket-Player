@@ -5,7 +5,11 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
           xmlns:tools="http://schemas.android.com/tools">
-    <application>
+    <!-- usesCleartextTraffic: the decoded Opus stream reaches
+         MediaPlayer over a loopback WAV stream (http://127.0.0.1).
+         All remote traffic is HTTPS/WSS; cleartext is only used
+         for that loopback stream. -->
+    <application android:usesCleartextTraffic="true">
         <!-- For example, an SDK's metadata:
         <meta-data android:name="com.example.sdk.OPTION" android:value="true" />
         -->
