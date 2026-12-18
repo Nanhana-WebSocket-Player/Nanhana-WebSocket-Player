@@ -1,46 +1,243 @@
-# The App Store and Google Play listing.
+# =============================================================================
+# FINAL — storefront.toml ready to copy into the repository.
+# 最終形（2026-12-18更新）。反映先: リポジトリ
+# Nanhana-WebSocket-Player/Nanhana-WebSocket-Player の store/storefront.toml
+# 反映手順: storefront-apply-guide.md（冒頭コメント削除の工程は不要。
+# このファイルはそのまま貼れる形にしてある）。
+#
+# 出典: store-listing-en/ja/ko/zht.md（2026-12-15）の長い説明・
+# キーワード・リリースノートを4言語すべて反映済み。
+# privacy-url は 2026-12-16 に開いて、アプリ用プライバシーポリシー
+# （Privacy Policy — Nanhana! WebSocket Player）が表示されることを確認済み。
+#
+# 未確認のため有効なキーにしていないもの（コメントのまま）:
+#   1. contact-email: 専用メアドの公開範囲が未確認。個人メールは載せない。
+#      連絡先はアプリ内Aboutと同様 GitHub Issues を使う想定。
+#   2. プロモーション文・カテゴリ・サポートURL等に対応するキー。
+#   3. スクリーンショット指定（実スクショ未用意。モックは提出不可）。
+# =============================================================================
+
+# The App Store and Google Play listing, also shown on the app's website:
+# https://daybrite.dev/docs/how-to/app-store-submissions#prepare-the-listing
+# `day store stage` writes what each store expects, and `day lint` checks the stores' limits.
+
 [storefront.submission-info]
-
-[storefront.metadata]
-name = "Nanhana! WebSocket Player"
-subtitle = "Listen to live voice rooms"
-short = "A listen-only player for live voice communities."
-description = """
-Nanhana! WebSocket Player plays live voice streams from small communities that speak the open listen protocol. Nanhana! is included by default; add other servers by URL. See live channels and listener counts, pin favorites, and fall asleep with the sleep timer. No comments, no ads, no tracking.
+# TODO(要確認): 審査担当者の連絡先。専用メアドは
+# GitHub / App Fair 連絡用に作ったものだが、ストア審査向けに公開される
+# 範囲が未確認のため、確認できるまでコメントアウトのままにすること。
+# contact-email = "<専用メアドをここに入れる>" # where a store reviewer writes back
+# 審査メモ（store-listing-en.md の Review notes。英語で提出する想定）。
+review-notes = """
+This is a listen-only app. There is no posting or commenting.
+On first launch, Nanhana! is already registered and its room list is shown. If a room is live, press Play to listen; outside live hours the player shows a waiting state.
+Other servers can be added by URL, but this is not needed for review.
+No account or sign-in is required.
 """
-keywords = ["voice", "live", "streaming", "websocket", "radio"]
-release-notes = "First release."
-privacy-url = "https://nanhana.nanhana.workers.dev/privacy"
 
+# -----------------------------------------------------------------------------
+# English (default locale) — from store-listing-en.md
+# -----------------------------------------------------------------------------
+[storefront.metadata]
+name = "Nanhana! WebSocket Player" # ≤30, the App Store name and Play title
+subtitle = "Listen to live voice rooms" # ≤30, App Store
+short = "A listen-only player for live voice communities. No ads, no tracking." # ≤80, Google Play
+description = """
+Nanhana! WebSocket Player is a listen-only player for live voice streams from small communities.
+
+Not every community lives on a big platform. Some run their own servers and stream live voice to whoever shows up. You can listen in a browser, but the audio may stop when the screen turns off or you switch apps. This app is a tool built for one job: listening.
+
+Nanhana!, a live voice community, is included by default, so you can open the app, pick a room, and press play. You can also add other servers that speak the open listen protocol just by entering their URL, and listen to many small communities from one app.
+
+What it does:
+
+- Channel list with live status — see which rooms are live and how many people are listening, updated every 10 seconds
+- Favorites — pin the servers you listen to most at the top
+- Add servers by URL — any server that speaks the open listen protocol can be added
+- Sleep timer — playback stops on its own, so you can fall asleep listening
+- Volume control and automatic reconnect — if the connection drops, the app reconnects by itself, and waits politely if the stream has not started yet
+- Multilingual interface — English, Japanese, Korean, and Traditional Chinese
+- Low data use with Opus — compatible servers can stream compressed Opus audio (Nanhana! sends 48 kbps, roughly 22 MB per hour)
+
+What it deliberately does not do:
+
+This app only listens. You cannot stream or post comments with it; to take part, use each community's website. With no comment box, there is no account to create and nothing to sign up for.
+
+Our promises:
+
+- No ads, no analytics, no tracking, no purchases
+- No personal information is collected, and nothing is sent from you: no microphone audio, no comments, no content of any kind
+- The only network connections are to the server you selected
+- Open source (GPL-2.0-or-later), so anyone can verify what the app does
+- Distributed through the non-profit App Fair project
+
+Live voice content comes from the server you connect to and is the responsibility of that server's operator. Only add servers you trust.
+
+A quiet little app for listening to small communities.
+"""
+keywords = ["voice", "live", "streaming", "websocket", "radio", "listen", "community", "rooms", "sleep timer", "favorites"] # App Store only; ≤100 characters joined
+release-notes = """
+First release. Nanhana! is included by default, so you can open the app and listen right away. Supports Opus playback, adding compatible servers, favorites, a sleep timer, and automatic reconnect.
+"""
+# 2026-12-16確認済み: このURLでアプリ用プライバシーポリシーが表示される。
+privacy-url = "https://nanhana.nanhana.workers.dev/privacy" # the App Store requires one
+# 未確認のためキー化していない候補（store-listing-en.md より）:
+#   promotional text: "A simple player that does one thing: let you listen to
+#     small live voice communities. Nanhana! is included by default, and you
+#     can add other servers by URL. No account, no ads, no tracking."
+#   category: Entertainment (first choice); Music or Social Networking (second)
+
+# -----------------------------------------------------------------------------
+# 日本語 — store-listing-ja.md より
+# -----------------------------------------------------------------------------
 [storefront.metadata.ja]
 name = "なんはな！WebSocketプレイヤー"
 subtitle = "音声配信を聴くアプリ"
-short = "音声配信コミュニティの聴く専用プレイヤー。"
+short = "音声配信コミュニティの聴く専用プレイヤー。広告・追跡なし。"
 description = """
-なんはな！WebSocketプレイヤーは、公開された視聴プロトコルに対応した小さなコミュニティの音声配信を聴くためのアプリです。なんはな！が最初から入っていて、他のサーバーもURLで追加できます。配信状態とリスナー数の表示、お気に入り、スリープタイマー付き。コメント・広告・解析はありません。
-"""
-keywords = ["voice", "live", "streaming", "websocket", "radio"]
-release-notes = "First release."
-privacy-url = "https://nanhana.nanhana.workers.dev/privacy"
+なんはな！WebSocketプレイヤーは、小さな音声配信コミュニティのライブ配信を聴くための、聴く専用プレイヤーです。
 
+大きなプラットフォームではなく、自分たちのサーバーで声の配信をしている小さなコミュニティがあります。そういう配信はブラウザでも聴けますが、画面を消したり他のアプリに切り替えたりすると音が止まってしまうことがあります。このアプリは、そういう配信を「聴く」ことだけに絞った道具です。
+
+最初から入っているのは、音声配信サイト「なんはな！」です。開いてすぐ、部屋を選んで再生できます。公開された視聴プロトコルに対応した他のコミュニティのサーバーも、URLを入れるだけで追加できます。ひとつのアプリで、いくつもの小さな配信を聴けます。
+
+■ できること
+
+・部屋の一覧と配信状態の表示 — どの部屋が配信中で、何人が聴いているかが分かります（10秒ごとに更新）
+・お気に入り — よく聴くサーバーを一覧の上に固定できます
+・サーバー追加 — URLを入れるだけで、対応サーバーを追加できます
+・スリープタイマー — 時間が来たら再生を止めるので、聴きながら眠れます
+・音量調整と自動再接続 — 接続が切れても自動でつなぎ直し、配信が始まる前は「配信待ち」で待機します
+・多言語表示 — 日本語・英語・韓国語・繁体字中国語
+・Opusで低通信量 — 対応サーバーの圧縮音声を受信できます（なんはな！は48kbps、1時間あたり約22MB）
+
+■ できないこと（わざと入れていません）
+
+このアプリは聴く専用です。配信すること、コメントを書くことはできません。参加したいときは、各コミュニティのWebサイトを使ってください。コメント欄がないので、アカウント登録も不要です。
+
+■ 安心のための約束
+
+・広告なし、解析なし、追跡なし、課金なし
+・個人情報を収集しません。マイクの音声やコメントなど、あなたから何かを送信することもありません
+・接続先は、あなたが選んだサーバーだけです
+・オープンソース（GPL-2.0-or-later）なので、中身は誰でも確認できます
+・非営利の App Fair プロジェクトを通じて配布されます
+
+配信される音声の内容は、接続先サーバーの運営者の責任です。信頼できるサーバーだけを追加してください。
+
+小さなコミュニティの声を、静かに聴くためのアプリです。
+"""
+keywords = ["音声配信", "ライブ", "ラジオ", "聴く専用", "WebSocket", "コミュニティ", "なんはな", "スリープタイマー", "お気に入り"]
+release-notes = """
+最初のリリースです。なんはな！が最初から入っていて、開いてすぐ部屋の配信を聴けます。Opus再生、対応サーバーの追加、お気に入り、スリープタイマー、自動再接続に対応しています。
+"""
+privacy-url = "https://nanhana.nanhana.workers.dev/privacy"
+# 未確認のためキー化していない候補（store-listing-ja.md より）:
+#   プロモーション文: 「小さな音声配信コミュニティを、聴くことだけに絞った
+#     シンプルなプレイヤーで。なんはな！が最初から入っていて、他のサーバーも
+#     URLで追加できます。アカウント不要、広告・追跡なし。」
+#   カテゴリ: エンターテインメント（第一候補）／ミュージック・
+#     ソーシャルネットワーキング（第二候補）
+
+# -----------------------------------------------------------------------------
+# 韓国語 (ko) — store-listing-ko.md より
+# -----------------------------------------------------------------------------
 [storefront.metadata.ko]
 name = "난하나! WebSocket 플레이어"
-subtitle = "음성 방송 듣기"
-short = "음성 방송 커뮤니티 전용 청취 플레이어."
+subtitle = "라이브 음성 방송을 듣는 앱"
+short = "음성 방송 커뮤니티를 듣기 전용으로 재생하는 플레이어. 광고·추적 없음."
 description = """
-난하나! WebSocket 플레이어는 공개 청취 프로토콜을 지원하는 작은 커뮤니티의 음성 방송을 듣는 앱입니다. 난하나!가 기본으로 포함되어 있으며 다른 서버도 URL로 추가할 수 있습니다. 방송 상태와 청취자 수 표시, 즐겨찾기, 취침 타이머를 지원합니다. 댓글·광고·추적은 없습니다.
+난하나! WebSocket 플레이어는 작은 음성 방송 커뮤니티의 라이브 방송을 듣기 위한, 듣기 전용 플레이어입니다.
+
+큰 플랫폼이 아니라, 자신들의 서버에서 음성 방송을 하는 작은 커뮤니티가 있습니다. 그런 방송은 브라우저에서도 들을 수 있지만, 화면을 끄거나 다른 앱으로 전환하면 소리가 멈춰 버릴 때가 있습니다. 이 앱은 그런 방송을 「듣는」 일에만 집중한 도구입니다.
+
+기본으로 포함되어 있는 것은 음성 방송 사이트 「난하나!」입니다. 열자마자 방을 골라 재생할 수 있습니다. 공개된 청취 프로토콜에 대응하는 다른 커뮤니티의 서버도 URL을 입력하는 것만으로 추가할 수 있습니다. 하나의 앱으로 여러 작은 방송을 들을 수 있습니다.
+
+■ 할 수 있는 것
+
+・방 목록과 방송 상태 표시 — 어떤 방이 방송 중이고, 몇 명이 듣고 있는지 알 수 있습니다(10초마다 갱신)
+・즐겨찾기 — 자주 듣는 서버를 목록 위에 고정할 수 있습니다
+・서버 추가 — URL을 입력하는 것만으로 대응 서버를 추가할 수 있습니다
+・수면 타이머 — 시간이 되면 재생을 멈추므로, 들으면서 잠들 수 있습니다
+・음량 조절과 자동 재연결 — 연결이 끊겨도 자동으로 다시 연결하고, 방송이 시작되기 전에는 「방송 대기」로 대기합니다
+・다국어 표시 — 일본어·영어·한국어·번체자 중국어
+・Opus로 낮은 데이터 사용량 — 대응 서버의 압축 음성을 수신할 수 있습니다(난하나!는 48kbps, 시간당 약 22MB)
+
+■ 할 수 없는 것(일부러 넣지 않았습니다)
+
+이 앱은 듣기 전용입니다. 방송하거나 댓글을 쓰는 것은 할 수 없습니다. 참여하고 싶을 때는 각 커뮤니티의 웹사이트를 이용해 주세요. 댓글란이 없으므로 계정 등록도 필요 없습니다.
+
+■ 안심을 위한 약속
+
+・광고 없음, 분석 없음, 추적 없음, 과금 없음
+・개인 정보를 수집하지 않습니다. 마이크 음성이나 댓글 등, 당신으로부터 무언가를 전송하는 일도 없습니다
+・연결 대상은 당신이 선택한 서버뿐입니다
+・오픈 소스(GPL-2.0-or-later)이므로 내용은 누구나 확인할 수 있습니다
+・비영리 App Fair 프로젝트를 통해 배포됩니다
+
+방송되는 음성의 내용은 연결 대상 서버 운영자의 책임입니다. 신뢰할 수 있는 서버만 추가해 주세요.
+
+작은 커뮤니티의 목소리를 조용히 듣기 위한 앱입니다.
 """
-keywords = ["voice", "live", "streaming", "websocket", "radio"]
-release-notes = "First release."
+keywords = ["음성방송", "라이브", "라디오", "듣기전용", "WebSocket", "커뮤니티", "난하나", "수면타이머", "즐겨찾기"]
+release-notes = """
+첫 번째 릴리스입니다. 난하나!가 기본으로 포함되어 있어, 열자마자 방의 방송을 들을 수 있습니다. Opus 재생, 대응 서버 추가, 즐겨찾기, 수면 타이머, 자동 재연결에 대응합니다.
+"""
 privacy-url = "https://nanhana.nanhana.workers.dev/privacy"
 
+# -----------------------------------------------------------------------------
+# 繁体字中国語 (zh-Hant) — store-listing-zht.md より
+# -----------------------------------------------------------------------------
 [storefront.metadata.zh-Hant]
 name = "Nanhana! WebSocket 播放器"
-subtitle = "收聽語音直播"
-short = "語音直播社群的專用收聽播放器。"
+subtitle = "聆聽語音直播的應用程式"
+short = "語音直播社群的專用聆聽播放器。無廣告、無追蹤。"
 description = """
-Nanhana! WebSocket 播放器用於收聽支援公開收聽協定的小型社群語音直播。內建 Nanhana!，也可透過 URL 新增其他伺服器。顯示直播狀態與收聽人數，支援我的最愛與睡眠計時器。沒有留言、廣告與追蹤。
+Nanhana! WebSocket 播放器是一款專用於聆聽小型語音直播社群直播的播放器。
+
+並非所有社群都在大型平台上。有些社群使用自己的伺服器進行語音直播。這類直播在瀏覽器中也能聆聽，但關閉螢幕或切換到其他應用程式時，聲音可能會中斷。這款應用程式就是專門為「聆聽」這類直播而設計的工具。
+
+預設包含的是語音直播網站「Nanhana!」。開啟後即可選擇房間並播放。只要輸入 URL，也能新增支援公開聆聽通訊協定的其他社群伺服器。一款應用程式，就能聆聽許多小型直播。
+
+■ 可以做的事
+
+・房間清單與直播狀態顯示 — 可以知道哪些房間正在直播、有多少人在聆聽（每 10 秒更新）
+・收藏 — 可以把常聽的伺服器固定在清單上方
+・新增伺服器 — 只要輸入 URL，就能新增支援的伺服器
+・睡眠定時器 — 時間到會停止播放，可以聽著入睡
+・音量調整與自動重新連線 — 連線中斷時會自動重新連線，直播開始前會以「等待直播」狀態待機
+・多語言顯示 — 日文、英文、韓文、繁體中文
+・Opus 低流量 — 可接收支援伺服器的壓縮音訊（Nanhana! 為 48kbps，每小時約 22MB）
+
+■ 不能做的事（刻意不加入）
+
+這款應用程式只能聆聽。無法直播，也無法留言。想要參與時，請使用各社群的網站。因為沒有留言欄，也不需要註冊帳號。
+
+■ 安心的承諾
+
+・無廣告、無分析、無追蹤、無付費項目
+・不收集個人資訊。也不會從您那裡傳送任何內容，例如麥克風聲音或留言
+・連線對象只有您選擇的伺服器
+・開放原始碼（GPL-2.0-or-later），任何人都能確認內容
+・透過非營利的 App Fair 專案發行
+
+直播語音的內容由連線伺服器的營運者負責。請只新增您信任的伺服器。
+
+這是一款安靜聆聽小型社群聲音的應用程式。
 """
-keywords = ["voice", "live", "streaming", "websocket", "radio"]
-release-notes = "First release."
+keywords = ["語音直播", "直播", "電台", "專用聆聽", "WebSocket", "社群", "Nanhana", "睡眠定時器", "收藏"]
+release-notes = """
+首次發布。預設包含 Nanhana!，開啟後即可聆聽房間直播。支援 Opus 播放、新增相容伺服器、收藏、睡眠定時器與自動重新連線。
+"""
 privacy-url = "https://nanhana.nanhana.workers.dev/privacy"
+
+# -----------------------------------------------------------------------------
+# スクリーンショット指定（未確認・コメントアウトのまま）
+# -----------------------------------------------------------------------------
+# Day ひな形のコメント例の形式。dayscript/demo.yaml の screenshot ステップ名は
+# channels / servers / player。掲載順の候補は screenshots-plan.md の優先順
+# （部屋一覧 → 再生画面 → サーバー一覧）。
+# 実スクショが用意でき、形式を Day ドキュメントで確認してから有効化すること。
+# screenshots-mock/ のモック画像は提出に使えない。
+#
+# [storefront.ios-uikit.apple-app-store.screenshots]
+# iphone = ["channels", "player", "servers"]
